@@ -155,15 +155,22 @@ private fun GnosisApp() {
     val latestPitch by rememberUpdatedState(speechPitch)
     val scope = rememberCoroutineScope()
 
-    DisposableEffect(context) {
-        val engine = TextToSpeech(context) { status ->
+       DisposableEffect(context) {
+        lateinit var engine: TextToSpeech
+        engine = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val engine = tts
-                var languageResult = engine?.setLanguage(Locale("es", "ES")) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                var languageResult = engine.setLanguage(Locale("es", "ES"))
                 if (languageResult < TextToSpeech.LANG_AVAILABLE) {
-                    languageResult = engine?.setLanguage(Locale("es", "MX")) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                    languageResult = engine.setLanguage(Locale("es", "MX"))
                 }
-                ttsReady = languageResult >= TextToSpeech.LANG_AVAILABLE
+                if (languageResult < TextToSpeech.LANG_AVAILABLE) {
+                    languageResult = engine.setLanguage(Locale.getDefault())
+                }
+                engine.setSpeechRate(latestRate)
+                engine.setPitch(latestPitch)
+                ttsReady = true
+            } else {
+                Toast.makeText(context, "Motor de voz no disponible en este teléfono.", Toast.LENGTH_LONG).show()
             }
         }
         tts = engine
@@ -178,7 +185,7 @@ private fun GnosisApp() {
             override fun onError(utteranceId: String?) {
                 android.os.Handler(context.mainLooper).post {
                     speaking = false
-                    Toast.makeText(context, "No se pudo completar la lectura en voz alta.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Error al reproducir voz.", Toast.LENGTH_SHORT).show()
                 }
             }
         })
@@ -188,6 +195,7 @@ private fun GnosisApp() {
             tts = null
         }
     }
+
     LaunchedEffect(speechRate, speechPitch) {
         tts?.setSpeechRate(latestRate)
         tts?.setPitch(latestPitch)
@@ -373,9 +381,16 @@ private fun importDocument(context: Context, uri: Uri): Book? {
 }
 
 private fun speakParagraph(engine: TextToSpeech?, text: String, index: Int) {
-    if (text.isBlank()) return
-    engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reader-$index")
+    val cleanText = text.trim()
+    if (engine == null || cleanText.isBlank()) return
+    val maxLen = TextToSpeech.getMaxSpeechInputLength().coerceAtMost(3500)
+    val safeText = if (cleanText.length > maxLen) cleanText.take(maxLen) else cleanText
+    val params = Bundle().apply {
+        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+    }
+    engine.speak(safeText, TextToSpeech.QUEUE_FLUSH, params, "reader-$index")
 }
+
 
 private fun launchRecognition(context: Context, launch: (Intent) -> Unit) {
     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
