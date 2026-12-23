@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -21,9 +22,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -37,6 +36,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.util.Locale
 
 enum class LibraryTab(val title: String) {
@@ -51,7 +54,8 @@ data class Book(
     val title: String,
     val author: String,
     val category: String,
-    val content: String
+    val content: String,
+    val isCustom: Boolean = false
 ) {
     fun paragraphs(): List<String> =
         content.split("\n\n", "\n")
@@ -71,6 +75,11 @@ data class NoteItem(
     val content: String
 )
 
+data class SavedBookmark(
+    val title: String,
+    val url: String
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,6 +94,153 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+object StorageHelper {
+    private const val PREFS_NAME = "biblioteca_gnosis_prefs"
+    private const val KEY_BOOKS = "custom_books_json"
+    private const val KEY_BOOKMARKS = "saved_bookmarks_json"
+    private const val KEY_NOTES = "saved_notes_json"
+
+    fun loadCustomBooks(context: Context): List<Book> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BOOKS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                Book(
+                    id = obj.getString("id"),
+                    title = obj.getString("title"),
+                    author = obj.optString("author", "Importado"),
+                    category = obj.optString("category", "Biblioteca Personal"),
+                    content = obj.getString("content"),
+                    isCustom = true
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveCustomBooks(context: Context, books: List<Book>) {
+        val arr = JSONArray()
+        books.filter { it.isCustom }.forEach { book ->
+            arr.put(JSONObject().apply {
+                put("id", book.id)
+                put("title", book.title)
+                put("author", book.author)
+                put("category", book.category)
+                put("content", book.content)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_BOOKS, arr.toString()).apply()
+    }
+
+    fun loadBookmarks(context: Context): List<SavedBookmark> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BOOKMARKS, null)
+        if (raw == null) {
+            return listOf(
+                SavedBookmark("Google", "https://google.com"),
+                SavedBookmark("Wikipedia Español", "https://wikipedia.org"),
+                SavedBookmark("Archive.org", "https://archive.org")
+            )
+        }
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                SavedBookmark(obj.getString("title"), obj.getString("url"))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveBookmarks(context: Context, list: List<SavedBookmark>) {
+        val arr = JSONArray()
+        list.forEach { bm ->
+            arr.put(JSONObject().apply {
+                put("title", bm.title)
+                put("url", bm.url)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_BOOKMARKS, arr.toString()).apply()
+    }
+
+    fun loadNotes(context: Context): List<NoteItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_NOTES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                NoteItem(
+                    id = obj.getLong("id"),
+                    bookTitle = obj.getString("bookTitle"),
+                    content = obj.getString("content")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveNotes(context: Context, notes: List<NoteItem>) {
+        val arr = JSONArray()
+        notes.forEach { note ->
+            arr.put(JSONObject().apply {
+                put("id", note.id)
+                put("bookTitle", note.bookTitle)
+                put("content", note.content)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_NOTES, arr.toString()).apply()
+    }
+}
+
+fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
+    var fileName = "Documento Importado"
+    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+        if (nameIdx >= 0 && cursor.moveToFirst()) {
+            fileName = cursor.getString(nameIdx).substringBeforeLast(".")
+        }
+    }
+
+    val mime = context.contentResolver.getType(uri).orEmpty()
+    val lower = uri.toString().lowercase()
+
+    if (mime == "application/pdf" || lower.endsWith(".pdf")) {
+        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: return fileName to ""
+        val rawString = String(rawBytes, Charsets.ISO_8859_1)
+        val regex = Regex("\\(([^()\\\\]{2,})\\)\\s*Tj")
+        val extracted = regex.findAll(rawString)
+            .map { it.groupValues[1].trim() }
+            .filter { it.any { ch -> ch.isLetter() } }
+            .joinToString(" ")
+        return if (extracted.length > 40) {
+            fileName to extracted
+        } else {
+            val pageCount = try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    PdfRenderer(pfd).use { it.pageCount }
+                } ?: 0
+            } catch (_: Exception) {
+                0
+            }
+            fileName to "Archivo PDF '$fileName' ($pageCount páginas). Este PDF contiene texto escaneado o comprimido; puedes pegar aquí su contenido o abrirlo en la pestaña Enlaces."
+        }
+    }
+
+    val text = context.contentResolver.openInputStream(uri)?.use { input ->
+        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+    }.orEmpty()
+    return fileName to text.trim()
 }
 class GnosisRepository(private val books: List<Book>) {
     fun search(query: String): List<PassageMatch> {
@@ -152,11 +308,13 @@ fun defaultBooks(): List<Book> = listOf(
 @Composable
 fun GnosisLibraryApp() {
     val context = LocalContext.current
-    val books = remember { defaultBooks() }
-    val repository = remember(books) { GnosisRepository(books) }
+    var allBooks by remember {
+        mutableStateOf(StorageHelper.loadCustomBooks(context) + defaultBooks())
+    }
+    val repository = remember(allBooks) { GnosisRepository(allBooks) }
 
     var selectedTab by remember { mutableStateOf(LibraryTab.READER) }
-    var selectedBook by remember { mutableStateOf(books.first()) }
+    var selectedBook by remember { mutableStateOf(allBooks.first()) }
     var selectedParagraph by remember { mutableIntStateOf(0) }
     var pastedText by remember { mutableStateOf("") }
     var latestPastedText by remember { mutableStateOf("") }
@@ -170,14 +328,42 @@ fun GnosisLibraryApp() {
 
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<PassageMatch>>(emptyList()) }
-    var webUrl by remember { mutableStateOf("https://www.google.com") }
-    var notes by remember { mutableStateOf<List<NoteItem>>(emptyList()) }
+    var bookmarks by remember { mutableStateOf(StorageHelper.loadBookmarks(context)) }
+    var webUrl by remember { mutableStateOf(bookmarks.firstOrNull()?.url ?: "https://google.com") }
+    var notes by remember { mutableStateOf(StorageHelper.loadNotes(context)) }
 
     val bgColor = Color(0xFF0E1116)
     val cardColor = Color(0xFF171C24)
     val textColor = Color(0xFFF1F5F9)
     val subtleText = Color(0xFF94A3B8)
     val accentColor = Color(0xFF38BDF8)
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val (title, extractedText) = extractTextFromUri(context, uri)
+            if (extractedText.isNotBlank()) {
+                val newBook = Book(
+                    id = "custom_${System.currentTimeMillis()}",
+                    title = title,
+                    author = "Archivo Importado",
+                    category = "PDF / Texto",
+                    content = extractedText,
+                    isCustom = true
+                )
+                val updated = listOf(newBook) + allBooks
+                allBooks = updated
+                StorageHelper.saveCustomBooks(context, updated)
+                selectedBook = newBook
+                selectedParagraph = 0
+                pastedText = ""
+                latestPastedText = ""
+                selectedTab = LibraryTab.READER
+            }
+        }
+    }
+
 
     val recognitionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -200,6 +386,7 @@ fun GnosisLibraryApp() {
             launchRecognition(context, recognitionLauncher::launch)
         }
     }
+
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
 
     DisposableEffect(context) {
@@ -290,6 +477,38 @@ fun GnosisLibraryApp() {
                         pastedText = it
                         latestPastedText = it
                     },
+                    onSavePastedAsBook = { title ->
+                        if (latestPastedText.isNotBlank()) {
+                            val cleanTitle = title.trim().ifEmpty { "Texto Guardado" }
+                            val newBook = Book(
+                                id = "pasted_${System.currentTimeMillis()}",
+                                title = cleanTitle,
+                                author = "Texto Pegado",
+                                category = "Biblioteca Personal",
+                                content = latestPastedText.trim(),
+                                isCustom = true
+                            )
+                            val updated = listOf(newBook) + allBooks
+                            allBooks = updated
+                            StorageHelper.saveCustomBooks(context, updated)
+                            selectedBook = newBook
+                            selectedParagraph = 0
+                            pastedText = ""
+                            latestPastedText = ""
+                        }
+                    },
+                    onImportFile = {
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
+                    },
+                    onDeleteCustomBook = { bookToDelete ->
+                        val updated = allBooks.filterNot { it.id == bookToDelete.id }
+                        allBooks = updated
+                        StorageHelper.saveCustomBooks(context, updated)
+                        if (selectedBook.id == bookToDelete.id) {
+                            selectedBook = updated.first()
+                            selectedParagraph = 0
+                        }
+                    },
                     fontSize = readerFontSize,
                     speechRate = speechRate,
                     speechPitch = speechPitch,
@@ -307,7 +526,7 @@ fun GnosisLibraryApp() {
                         pastedText = ""
                         latestPastedText = ""
                     },
-                    availableBooks = books,
+                    availableBooks = allBooks,
                     onSpeak = { index ->
                         if (latestPastedText.isNotBlank()) {
                             speakParagraph(tts, latestPastedText, "pasted-text")
@@ -345,7 +564,6 @@ fun GnosisLibraryApp() {
                         paused = false
                     }
                 )
-
                 LibraryTab.SEARCH -> SearchScreen(
                     query = query,
                     results = searchResults,
@@ -359,7 +577,7 @@ fun GnosisLibraryApp() {
                         webUrl = if (encoded.isNotEmpty()) {
                             "https://google.com"
                         } else {
-                            "https://www.google.com"
+                            "https://google.com"
                         }
                         selectedTab = LibraryTab.LINKS
                     },
@@ -394,6 +612,24 @@ fun GnosisLibraryApp() {
                 LibraryTab.LINKS -> LinksScreen(
                     url = webUrl,
                     onUrlChange = { webUrl = it },
+                    bookmarks = bookmarks,
+                    onSaveBookmark = { title, link ->
+                        val cleanUrl = link.trim()
+                        if (cleanUrl.isNotEmpty()) {
+                            val cleanTitle = title.trim().ifEmpty {
+                                cleanUrl.removePrefix("https://").removePrefix("http://").take(28)
+                            }
+                            val updated = listOf(SavedBookmark(cleanTitle, cleanUrl)) +
+                                bookmarks.filterNot { it.url == cleanUrl }
+                            bookmarks = updated
+                            StorageHelper.saveBookmarks(context, updated)
+                        }
+                    },
+                    onDeleteBookmark = { bm ->
+                        val updated = bookmarks.filterNot { it.url == bm.url }
+                        bookmarks = updated
+                        StorageHelper.saveBookmarks(context, updated)
+                    },
                     cardColor = cardColor,
                     textColor = textColor,
                     subtleText = subtleText,
@@ -406,18 +642,25 @@ fun GnosisLibraryApp() {
                     cardColor = cardColor,
                     textColor = textColor,
                     subtleText = subtleText,
+                    onImportFile = {
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
+                    },
                     onAddNote = { content ->
                         if (content.isNotBlank()) {
-                            notes = listOf(
+                            val updated = listOf(
                                 NoteItem(
                                     bookTitle = selectedBook.title,
                                     content = content.trim()
                                 )
                             ) + notes
+                            notes = updated
+                            StorageHelper.saveNotes(context, updated)
                         }
                     },
                     onDeleteNote = { id ->
-                        notes = notes.filterNot { it.id == id }
+                        val updated = notes.filterNot { it.id == id }
+                        notes = updated
+                        StorageHelper.saveNotes(context, updated)
                     }
                 )
             }
@@ -431,6 +674,9 @@ fun ReaderScreen(
     selectedParagraph: Int,
     pastedText: String,
     onPastedTextChange: (String) -> Unit,
+    onSavePastedAsBook: (String) -> Unit,
+    onImportFile: () -> Unit,
+    onDeleteCustomBook: (Book) -> Unit,
     fontSize: Float,
     speechRate: Float,
     speechPitch: Float,
@@ -450,6 +696,7 @@ fun ReaderScreen(
 ) {
     val paragraphs = remember(book) { book.paragraphs() }
     var showBookMenu by remember { mutableStateOf(false) }
+    var customBookTitle by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier
@@ -469,12 +716,21 @@ fun ReaderScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(book.title, color = textColor, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            Text("${book.author} · ${book.category}", color = subtleText, fontSize = 13.sp)
+                            Text(
+                                text = book.title,
+                                color = textColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                text = "${book.author} · ${book.category}",
+                                color = subtleText,
+                                fontSize = 13.sp
+                            )
                         }
                         Box {
                             OutlinedButton(onClick = { showBookMenu = true }) {
-                                Text("Libros")
+                                Text("Libros (${availableBooks.size})")
                             }
                             DropdownMenu(
                                 expanded = showBookMenu,
@@ -482,7 +738,31 @@ fun ReaderScreen(
                             ) {
                                 availableBooks.forEach { item ->
                                     DropdownMenuItem(
-                                        text = { Text(item.title) },
+                                        text = {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = item.title,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (item.isCustom) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            onDeleteCustomBook(item)
+                                                            showBookMenu = false
+                                                        }
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Delete,
+                                                            contentDescription = "Eliminar libro"
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        },
                                         onClick = {
                                             onChooseBook(item)
                                             showBookMenu = false
@@ -491,6 +771,17 @@ fun ReaderScreen(
                                 }
                             }
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = onImportFile,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Importar libro PDF o TXT")
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -532,14 +823,47 @@ fun ReaderScreen(
         }
 
         item {
-            OutlinedTextField(
-                value = pastedText,
-                onValueChange = onPastedTextChange,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Pegar texto personalizado para leer en voz alta") },
-                minLines = 2,
-                maxLines = 5
-            )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = cardColor),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = pastedText,
+                        onValueChange = onPastedTextChange,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Pegar texto para leer o guardar en biblioteca") },
+                        minLines = 2,
+                        maxLines = 5
+                    )
+                    if (pastedText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = customBookTitle,
+                                onValueChange = { customBookTitle = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                label = { Text("Título del libro") }
+                            )
+                            Button(
+                                onClick = {
+                                    onSavePastedAsBook(customBookTitle)
+                                    customBookTitle = ""
+                                }
+                            ) {
+                                Text("Guardar libro")
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         itemsIndexed(paragraphs) { index, paragraph ->
@@ -564,7 +888,6 @@ fun ReaderScreen(
         }
     }
 }
-
 @Composable
 fun SearchScreen(
     query: String,
@@ -656,18 +979,57 @@ fun SearchScreen(
 fun LinksScreen(
     url: String,
     onUrlChange: (String) -> Unit,
+    bookmarks: List<SavedBookmark>,
+    onSaveBookmark: (String, String) -> Unit,
+    onDeleteBookmark: (SavedBookmark) -> Unit,
     cardColor: Color,
     textColor: Color,
     subtleText: Color,
     accentColor: Color
 ) {
     var inputUrl by remember(url) { mutableStateOf(url) }
-    val quickLinks = listOf(
-        "Google" to "https://www.google.com",
-        "Wikipedia" to "https://wikipedia.org",
-        "Archive.org" to "https://archive.org"
-    )
+    var currentLoadedUrl by remember(url) { mutableStateOf(url) }
+    var showBookmarksMenu by remember { mutableStateOf(false) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var bookmarkTitle by remember { mutableStateOf("") }
 
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("Guardar página en selector") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = currentLoadedUrl,
+                        color = subtleText,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = bookmarkTitle,
+                        onValueChange = { bookmarkTitle = it },
+                        singleLine = true,
+                        label = { Text("Nombre (ej. Libros Gnosis)") }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveBookmark(bookmarkTitle, currentLoadedUrl)
+                        bookmarkTitle = ""
+                        showSaveDialog = false
+                    }
+                ) {
+                    Text("Guardar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -676,7 +1038,7 @@ fun LinksScreen(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedTextField(
@@ -695,6 +1057,7 @@ fun LinksScreen(
                     } else {
                         "https://${inputUrl.trim()}"
                     }
+                    currentLoadedUrl = formatted
                     onUrlChange(formatted)
                 }
             ) {
@@ -702,15 +1065,69 @@ fun LinksScreen(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            quickLinks.forEach { (label, link) ->
-                AssistChip(
-                    onClick = {
-                        inputUrl = link
-                        onUrlChange(link)
-                    },
-                    label = { Text(label, color = accentColor) }
-                )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                OutlinedButton(
+                    onClick = { showBookmarksMenu = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Bookmarks, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Páginas guardadas (${bookmarks.size})")
+                }
+                DropdownMenu(
+                    expanded = showBookmarksMenu,
+                    onDismissRequest = { showBookmarksMenu = false }
+                ) {
+                    bookmarks.forEach { bm ->
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(bm.title, fontWeight = FontWeight.SemiBold)
+                                        Text(bm.url, fontSize = 11.sp, color = subtleText)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onDeleteBookmark(bm)
+                                            showBookmarksMenu = false
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Eliminar"
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                inputUrl = bm.url
+                                currentLoadedUrl = bm.url
+                                onUrlChange(bm.url)
+                                showBookmarksMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    bookmarkTitle = ""
+                    showSaveDialog = true
+                }
+            ) {
+                Icon(Icons.Default.BookmarkAdd, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Guardar", color = accentColor)
             }
         }
 
@@ -725,7 +1142,14 @@ fun LinksScreen(
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
-                        webViewClient = WebViewClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                if (!loadedUrl.isNullOrBlank()) {
+                                    currentLoadedUrl = loadedUrl
+                                    inputUrl = loadedUrl
+                                }
+                            }
+                        }
                         loadUrl(url)
                     }
                 },
@@ -746,6 +1170,7 @@ fun NotesScreen(
     cardColor: Color,
     textColor: Color,
     subtleText: Color,
+    onImportFile: () -> Unit,
     onAddNote: (String) -> Unit,
     onDeleteNote: (Long) -> Unit
 ) {
@@ -757,6 +1182,15 @@ fun NotesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        OutlinedButton(
+            onClick = onImportFile,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.UploadFile, contentDescription = null)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Importar libro PDF o TXT a la Biblioteca")
+        }
+
         Text(
             text = "Notas de estudio · $currentBookTitle",
             color = subtleText,
@@ -831,8 +1265,11 @@ fun NotesScreen(
 fun speakParagraph(tts: TextToSpeech?, text: String, utteranceId: String) {
     val clean = text.trim()
     if (clean.isEmpty() || tts == null) return
+    val params = Bundle().apply {
+        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+    }
     tts.stop()
-    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
 }
 
 fun launchRecognition(context: Context, launcher: (Intent) -> Unit) {
@@ -848,3 +1285,4 @@ fun launchRecognition(context: Context, launcher: (Intent) -> Unit) {
         launcher(intent)
     }
 }
+
