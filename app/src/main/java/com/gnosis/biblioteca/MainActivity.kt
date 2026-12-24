@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -36,6 +35,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -66,7 +68,8 @@ data class Book(
 data class PassageMatch(
     val book: Book,
     val index: Int,
-    val text: String
+    val text: String,
+    val pageLabel: String = ""
 )
 
 data class NoteItem(
@@ -83,6 +86,7 @@ data class SavedBookmark(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PDFBoxResourceLoader.init(applicationContext)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(
@@ -215,25 +219,35 @@ fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
     val lower = uri.toString().lowercase()
 
     if (mime == "application/pdf" || lower.endsWith(".pdf")) {
-        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: return fileName to ""
-        val rawString = String(rawBytes, Charsets.ISO_8859_1)
-        val regex = Regex("\\(([^()\\\\]{2,})\\)\\s*Tj")
-        val extracted = regex.findAll(rawString)
-            .map { it.groupValues[1].trim() }
-            .filter { it.any { ch -> ch.isLetter() } }
-            .joinToString(" ")
-        return if (extracted.length > 40) {
-            fileName to extracted
-        } else {
-            val pageCount = try {
-                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    PdfRenderer(pfd).use { it.pageCount }
-                } ?: 0
-            } catch (_: Exception) {
-                0
-            }
-            fileName to "Archivo PDF '$fileName' ($pageCount páginas). Este PDF contiene texto escaneado o comprimido; puedes pegar aquí su contenido o abrirlo en la pestaña Enlaces."
+        return try {
+            PDFBoxResourceLoader.init(context.applicationContext)
+            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                PDDocument.load(inputStream).use { document ->
+                    val totalPages = document.numberOfPages
+                    val stripper = PDFTextStripper()
+                    val fullText = StringBuilder()
+
+                    for (page in 1..totalPages) {
+                        stripper.startPage = page
+                        stripper.endPage = page
+                        val pageText = stripper.getText(document).trim()
+                        if (pageText.isNotEmpty()) {
+                            fullText.append("[Página $page de $totalPages]\n")
+                            fullText.append(pageText)
+                            fullText.append("\n\n")
+                        }
+                    }
+
+                    val result = fullText.toString().trim()
+                    if (result.length > 20) {
+                        fileName to result
+                    } else {
+                        fileName to "Archivo PDF '$fileName' ($totalPages páginas). Este PDF contiene solo imágenes escaneadas sin capa de texto."
+                    }
+                }
+            } ?: (fileName to "")
+        } catch (e: Exception) {
+            fileName to "Error al leer el PDF '$fileName': ${e.localizedMessage ?: "formato no soportado"}"
         }
     }
 
@@ -242,23 +256,81 @@ fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
     }.orEmpty()
     return fileName to text.trim()
 }
+
 class GnosisRepository(private val books: List<Book>) {
+    private val stopWords = setOf(
+        "que", "qué", "como", "cómo", "cual", "cuál", "cuales", "cuáles",
+        "donde", "dónde", "cuando", "cuándo", "quien", "quién", "por", "para",
+        "con", "sin", "sobre", "entre", "hasta", "desde", "del", "las", "los",
+        "una", "uno", "unos", "unas", "esta", "este", "esto", "estos", "estas",
+        "ese", "esa", "eso", "esos", "esas", "son", "ser", "fue", "era", "hay",
+        "tiene", "tienen", "dice", "habla", "explica", "significa", "libro", "pdf"
+    )
+
+    private fun normalize(input: String): String {
+        return input.lowercase()
+            .replace("á", "a")
+            .replace("é", "e")
+            .replace("í", "i")
+            .replace("ó", "o")
+            .replace("ú", "u")
+            .replace("ü", "u")
+    }
+
     fun search(query: String): List<PassageMatch> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
-        val results = mutableListOf<PassageMatch>()
+
+        val normClean = normalize(clean)
+        val keywords = normClean
+            .replace(Regex("[^a-z0-9ñ\\s]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 && it !in stopWords }
+            .distinct()
+
+        val scored = mutableListOf<Pair<Int, PassageMatch>>()
+
         for (book in books) {
+            var currentPage = ""
             book.paragraphs().forEachIndexed { idx, paragraph ->
-                if (
-                    paragraph.contains(clean, ignoreCase = true) ||
-                    book.title.contains(clean, ignoreCase = true) ||
-                    book.category.contains(clean, ignoreCase = true)
-                ) {
-                    results.add(PassageMatch(book = book, index = idx, text = paragraph))
+                if (paragraph.startsWith("[Página ") && paragraph.endsWith("]")) {
+                    currentPage = paragraph.removePrefix("[").removeSuffix("]")
+                    return@forEachIndexed
+                }
+
+                val normPara = normalize(paragraph)
+                var score = 0
+
+                if (normPara.contains(normClean)) {
+                    score += 100
+                }
+
+                if (keywords.isNotEmpty()) {
+                    val matchedWords = keywords.count { word -> normPara.contains(word) }
+                    if (matchedWords == keywords.size) {
+                        score += 50 + matchedWords * 10
+                    } else if (matchedWords > 0 && (keywords.size == 1 || matchedWords >= (keywords.size + 1) / 2)) {
+                        score += matchedWords * 10
+                    }
+                }
+
+                if (score > 0) {
+                    scored.add(
+                        score to PassageMatch(
+                            book = book,
+                            index = idx,
+                            text = paragraph,
+                            pageLabel = currentPage
+                        )
+                    )
                 }
             }
         }
-        return results
+
+        return scored
+            .sortedByDescending { it.first }
+            .take(60)
+            .map { it.second }
     }
 }
 
@@ -269,11 +341,11 @@ fun defaultBooks(): List<Book> = listOf(
         author = "Biblioteca Gnóstica",
         category = "Práctica Interior",
         content = """
-            La meditación profunda comienza cuando la mente aprende a observar sin identificar ni juzgar cada pensamiento que surge en la pantalla del entendimiento.
+            La meditación profunda comienza cuando la mente aprende a observar sin identificarse con los pensamientos pasajeros.
 
-            Al relajar el cuerpo físico y armonizar la respiración, la conciencia se libera gradualmente de las tensiones mecánicas del día y penetra en el silencio interior.
+            Al relajar el cuerpo físico y armonizar la respiración, la conciencia se libera gradualmente de la agitación mecánica.
 
-            En ese estado de quietud vigilante, la comprensión directa reemplaza al razonamiento superficial y permite captar el significado íntimo de cada enseñanza.
+            En ese estado de quietud vigilante, la comprensión directa reemplaza al razonamiento superficial.
         """.trimIndent()
     ),
     Book(
@@ -282,11 +354,11 @@ fun defaultBooks(): List<Book> = listOf(
         author = "Biblioteca Gnóstica",
         category = "Psicología",
         content = """
-            Conocerse a sí mismo exige autoobservación constante de instante en instante, diferenciando entre la esencia consciente y las reacciones automáticas.
+            Conocerse a sí mismo exige autoobservación constante de instante en instante, en la vida práctica y cotidiana.
 
-            Cuando comprendemos el origen de una emoción negativa, esta pierde su fuerza mecánica y se transforma en serenidad y claridad mental.
+            Cuando comprendemos el origen de una emoción negativa, esta pierde su fuerza mecánica sobre nuestra conducta.
 
-            El recuerdo de sí mismo en medio de las actividades cotidianas despierta la atención plena y fortalece la voluntad consciente.
+            El recuerdo de sí mismo en medio de las actividades cotidianas despierta la atención consciente.
         """.trimIndent()
     ),
     Book(
@@ -295,14 +367,15 @@ fun defaultBooks(): List<Book> = listOf(
         author = "Biblioteca Gnóstica",
         category = "Filosofía",
         content = """
-            Los antiguos tratados alquímicos describen en lenguaje simbólico el refinamiento de las energías vitales y anímicas del ser humano.
+            Los antiguos tratados alquímicos describen en lenguaje simbólico el refinamiento de las energías creadoras del ser humano.
 
-            La transmutación interior requiere disciplina, pureza de intención y equilibrio entre pensamiento, sentimiento y acción consciente.
+            La transmutación interior requiere disciplina, pureza de intención y equilibrio entre mente, emoción y voluntad.
 
-            Cada símbolo tradicional es una llave destinada a despertar facultades latentes cuando se estudia con reflexión y práctica diaria.
+            Cada símbolo tradicional es una llave destinada a despertar facultades latentes en la conciencia.
         """.trimIndent()
     )
 )
+
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -363,7 +436,6 @@ fun GnosisLibraryApp() {
             }
         }
     }
-
 
     val recognitionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -428,7 +500,6 @@ fun GnosisLibraryApp() {
         tts?.setSpeechRate(speechRate)
         tts?.setPitch(speechPitch)
     }
-
     Scaffold(
         containerColor = bgColor,
         topBar = {
@@ -757,7 +828,7 @@ fun ReaderScreen(
                                                     ) {
                                                         Icon(
                                                             imageVector = Icons.Default.Delete,
-                                                            contentDescription = "Eliminar libro"
+                                                            contentDescription = "Eliminar"
                                                         )
                                                     }
                                                 }
@@ -802,7 +873,7 @@ fun ReaderScreen(
                             onClick = onPauseResume,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (speaking) "Pausar" else if (paused) "Reanudar" else "Continuar")
+                            Text(if (speaking) "Pausar" else if (paused) "Reanudar" else "Pausar")
                         }
                         OutlinedButton(onClick = onStop) {
                             Icon(Icons.Default.Stop, contentDescription = "Detener")
@@ -810,6 +881,7 @@ fun ReaderScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+
                     Text("Tamaño letra: ${fontSize.toInt()} sp", color = subtleText, fontSize = 12.sp)
                     Slider(value = fontSize, onValueChange = onFontChange, valueRange = 13f..26f)
 
@@ -817,7 +889,7 @@ fun ReaderScreen(
                     Slider(value = speechRate, onValueChange = onRateChange, valueRange = 0.6f..1.8f)
 
                     Text("Tono voz: ${"%.1f".format(speechPitch)}", color = subtleText, fontSize = 12.sp)
-                    Slider(value = speechPitch, onValueChange = onPitchChange, valueRange = 0.7f..1.5f)
+                    Slider(value = speechPitch, onValueChange = onPitchChange, valueRange = 0.7f..1.4f)
                 }
             }
         }
@@ -915,7 +987,7 @@ fun SearchScreen(
                 onSearch()
             },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Buscar en la biblioteca o en la web") },
+            label = { Text("Buscar o preguntar en la biblioteca") },
             singleLine = true,
             trailingIcon = {
                 IconButton(onClick = onVoice) {
@@ -938,7 +1010,7 @@ fun SearchScreen(
 
         if (results.isEmpty() && query.isNotBlank()) {
             Text(
-                text = "Sin coincidencias internas. Prueba 'Buscar en Web'.",
+                text = "Sin coincidencias internas. Prueba con otras palabras clave o 'Buscar en Web'.",
                 color = subtle,
                 fontSize = 14.sp
             )
@@ -951,9 +1023,14 @@ fun SearchScreen(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
+                        val header = if (match.pageLabel.isNotEmpty()) {
+                            "${match.book.title} · ${match.pageLabel} · Párrafo ${match.index + 1}"
+                        } else {
+                            "${match.book.title} · Párrafo ${match.index + 1}"
+                        }
                         Text(
-                            text = "${match.book.title} · Párrafo ${match.index + 1}",
-                            color = subtle,
+                            text = header,
+                            color = Color(0xFF38BDF8),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1030,6 +1107,7 @@ fun LinksScreen(
             }
         )
     }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
