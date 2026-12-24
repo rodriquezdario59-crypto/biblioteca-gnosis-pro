@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -69,6 +72,8 @@ data class PassageMatch(
     val book: Book,
     val index: Int,
     val text: String,
+    val contextBefore: String = "",
+    val contextAfter: String = "",
     val pageLabel: String = ""
 )
 
@@ -205,6 +210,45 @@ object StorageHelper {
             .edit().putString(KEY_NOTES, arr.toString()).apply()
     }
 }
+fun cleanPdfPageText(raw: String): String {
+    val lines = raw.replace("\r\n", "\n")
+        .split("\n")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    if (lines.isEmpty()) return ""
+
+    val paragraphs = mutableListOf<String>()
+    val current = StringBuilder()
+
+    for (line in lines) {
+        if (current.isEmpty()) {
+            current.append(line)
+        } else {
+            val prevText = current.toString()
+            if (prevText.endsWith("-") && line.firstOrNull()?.isLowerCase() == true) {
+                current.deleteCharAt(current.length - 1)
+                current.append(line)
+            } else if (
+                prevText.endsWith(".") ||
+                prevText.endsWith(":") ||
+                prevText.endsWith("!") ||
+                prevText.endsWith("?") ||
+                prevText.endsWith("»")
+            ) {
+                paragraphs.add(prevText)
+                current.clear()
+                current.append(line)
+            } else {
+                current.append(" ").append(line)
+            }
+        }
+    }
+    if (current.isNotEmpty()) {
+        paragraphs.add(current.toString())
+    }
+    return paragraphs.joinToString("\n")
+}
 
 fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
     var fileName = "Documento Importado"
@@ -230,10 +274,10 @@ fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
                     for (page in 1..totalPages) {
                         stripper.startPage = page
                         stripper.endPage = page
-                        val pageText = stripper.getText(document).trim()
-                        if (pageText.isNotEmpty()) {
+                        val cleanedPage = cleanPdfPageText(stripper.getText(document))
+                        if (cleanedPage.isNotEmpty()) {
                             fullText.append("[Página $page de $totalPages]\n")
-                            fullText.append(pageText)
+                            fullText.append(cleanedPage)
                             fullText.append("\n\n")
                         }
                     }
@@ -291,8 +335,9 @@ class GnosisRepository(private val books: List<Book>) {
         val scored = mutableListOf<Pair<Int, PassageMatch>>()
 
         for (book in books) {
+            val paras = book.paragraphs()
             var currentPage = ""
-            book.paragraphs().forEachIndexed { idx, paragraph ->
+            paras.forEachIndexed { idx, paragraph ->
                 if (paragraph.startsWith("[Página ") && paragraph.endsWith("]")) {
                     currentPage = paragraph.removePrefix("[").removeSuffix("]")
                     return@forEachIndexed
@@ -315,11 +360,20 @@ class GnosisRepository(private val books: List<Book>) {
                 }
 
                 if (score > 0) {
+                    val before = paras.getOrNull(idx - 1)
+                        ?.takeUnless { it.startsWith("[Página ") }
+                        .orEmpty()
+                    val after = paras.getOrNull(idx + 1)
+                        ?.takeUnless { it.startsWith("[Página ") }
+                        .orEmpty()
+
                     scored.add(
                         score to PassageMatch(
                             book = book,
                             index = idx,
                             text = paragraph,
+                            contextBefore = before,
+                            contextAfter = after,
                             pageLabel = currentPage
                         )
                     )
@@ -376,7 +430,6 @@ fun defaultBooks(): List<Book> = listOf(
     )
 )
 
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GnosisLibraryApp() {
@@ -389,6 +442,7 @@ fun GnosisLibraryApp() {
     var selectedTab by remember { mutableStateOf(LibraryTab.READER) }
     var selectedBook by remember { mutableStateOf(allBooks.first()) }
     var selectedParagraph by remember { mutableIntStateOf(0) }
+    var scrollSignal by remember { mutableIntStateOf(0) }
     var pastedText by remember { mutableStateOf("") }
     var latestPastedText by remember { mutableStateOf("") }
 
@@ -398,6 +452,7 @@ fun GnosisLibraryApp() {
 
     var speaking by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
+    var autoAdvance by remember { mutableStateOf(false) }
 
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<PassageMatch>>(emptyList()) }
@@ -410,6 +465,31 @@ fun GnosisLibraryApp() {
     val textColor = Color(0xFFF1F5F9)
     val subtleText = Color(0xFF94A3B8)
     val accentColor = Color(0xFF38BDF8)
+
+    val currentBookState by rememberUpdatedState(selectedBook)
+    val currentParagraphState by rememberUpdatedState(selectedParagraph)
+    val autoAdvanceState by rememberUpdatedState(autoAdvance)
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+    val ttsState by rememberUpdatedState(tts)
+
+    fun speakFromIndex(index: Int) {
+        val paras = currentBookState.paragraphs()
+        if (paras.isEmpty()) return
+        var target = index.coerceIn(0, paras.lastIndex)
+        while (target < paras.size && paras[target].startsWith("[Página ") && paras[target].endsWith("]")) {
+            target++
+        }
+        if (target >= paras.size) {
+            autoAdvance = false
+            speaking = false
+            paused = false
+            return
+        }
+        selectedParagraph = target
+        scrollSignal++
+        autoAdvance = true
+        speakParagraph(ttsState, paras[target], "reader-$target")
+    }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -430,6 +510,7 @@ fun GnosisLibraryApp() {
                 StorageHelper.saveCustomBooks(context, updated)
                 selectedBook = newBook
                 selectedParagraph = 0
+                scrollSignal++
                 pastedText = ""
                 latestPastedText = ""
                 selectedTab = LibraryTab.READER
@@ -459,8 +540,6 @@ fun GnosisLibraryApp() {
         }
     }
 
-    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
-
     DisposableEffect(context) {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(context) { status ->
@@ -478,18 +557,28 @@ fun GnosisLibraryApp() {
                     override fun onDone(utteranceId: String?) {
                         speaking = false
                         paused = false
+                        if (autoAdvanceState && utteranceId?.startsWith("reader-") == true) {
+                            val nextIndex = currentParagraphState + 1
+                            if (nextIndex < currentBookState.paragraphs().size) {
+                                speakFromIndex(nextIndex)
+                            } else {
+                                autoAdvance = false
+                            }
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         speaking = false
                         paused = false
+                        autoAdvance = false
                     }
                 })
                 tts = engine
             }
         }
         onDispose {
+            autoAdvance = false
             engine?.stop()
             engine?.shutdown()
             tts = null
@@ -500,6 +589,7 @@ fun GnosisLibraryApp() {
         tts?.setSpeechRate(speechRate)
         tts?.setPitch(speechPitch)
     }
+
     Scaffold(
         containerColor = bgColor,
         topBar = {
@@ -543,6 +633,7 @@ fun GnosisLibraryApp() {
                 LibraryTab.READER -> ReaderScreen(
                     book = selectedBook,
                     selectedParagraph = selectedParagraph,
+                    scrollSignal = scrollSignal,
                     pastedText = pastedText,
                     onPastedTextChange = {
                         pastedText = it
@@ -564,6 +655,7 @@ fun GnosisLibraryApp() {
                             StorageHelper.saveCustomBooks(context, updated)
                             selectedBook = newBook
                             selectedParagraph = 0
+                            scrollSignal++
                             pastedText = ""
                             latestPastedText = ""
                         }
@@ -578,6 +670,7 @@ fun GnosisLibraryApp() {
                         if (selectedBook.id == bookToDelete.id) {
                             selectedBook = updated.first()
                             selectedParagraph = 0
+                            scrollSignal++
                         }
                     },
                     fontSize = readerFontSize,
@@ -592,44 +685,46 @@ fun GnosisLibraryApp() {
                     onRateChange = { speechRate = it },
                     onPitchChange = { speechPitch = it },
                     onChooseBook = {
+                        autoAdvance = false
+                        tts?.stop()
+                        speaking = false
+                        paused = false
                         selectedBook = it
                         selectedParagraph = 0
+                        scrollSignal++
                         pastedText = ""
                         latestPastedText = ""
+                    },
+                    onJumpToParagraph = { targetIndex ->
+                        selectedParagraph = targetIndex
+                        scrollSignal++
                     },
                     availableBooks = allBooks,
                     onSpeak = { index ->
                         if (latestPastedText.isNotBlank()) {
+                            autoAdvance = false
                             speakParagraph(tts, latestPastedText, "pasted-text")
                         } else {
-                            selectedParagraph = index
-                            speakParagraph(
-                                tts,
-                                selectedBook.paragraphs().getOrElse(index) { "" },
-                                "reader-$index"
-                            )
+                            speakFromIndex(index)
                         }
                     },
                     onPauseResume = {
                         if (speaking) {
+                            autoAdvance = false
                             tts?.stop()
                             speaking = false
                             paused = true
                         } else {
                             if (latestPastedText.isNotBlank()) {
+                                autoAdvance = false
                                 speakParagraph(tts, latestPastedText, "pasted-text")
                             } else {
-                                speakParagraph(
-                                    tts,
-                                    selectedBook.paragraphs().getOrElse(selectedParagraph) { "" },
-                                    "reader-$selectedParagraph"
-                                )
+                                speakFromIndex(selectedParagraph)
                             }
-                            speaking = true
-                            paused = false
                         }
                     },
                     onStop = {
+                        autoAdvance = false
                         tts?.stop()
                         speaking = false
                         paused = false
@@ -666,14 +761,16 @@ fun GnosisLibraryApp() {
                     onListen = { passage ->
                         selectedBook = passage.book
                         selectedParagraph = passage.index
+                        scrollSignal++
                         pastedText = ""
                         latestPastedText = ""
                         selectedTab = LibraryTab.READER
-                        speakParagraph(tts, passage.text, "reader-${passage.index}")
+                        speakFromIndex(passage.index)
                     },
                     onOpenPassage = { passage ->
                         selectedBook = passage.book
                         selectedParagraph = passage.index
+                        scrollSignal++
                         pastedText = ""
                         latestPastedText = ""
                         selectedTab = LibraryTab.READER
@@ -738,11 +835,11 @@ fun GnosisLibraryApp() {
         }
     }
 }
-
 @Composable
 fun ReaderScreen(
     book: Book,
     selectedParagraph: Int,
+    scrollSignal: Int,
     pastedText: String,
     onPastedTextChange: (String) -> Unit,
     onSavePastedAsBook: (String) -> Unit,
@@ -760,6 +857,7 @@ fun ReaderScreen(
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onChooseBook: (Book) -> Unit,
+    onJumpToParagraph: (Int) -> Unit,
     availableBooks: List<Book>,
     onSpeak: (Int) -> Unit,
     onPauseResume: () -> Unit,
@@ -768,8 +866,21 @@ fun ReaderScreen(
     val paragraphs = remember(book) { book.paragraphs() }
     var showBookMenu by remember { mutableStateOf(false) }
     var customBookTitle by remember { mutableStateOf("") }
+    var pageInput by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val hasPageHeaders = remember(paragraphs) {
+        paragraphs.any { it.startsWith("[Página ") && it.endsWith("]") }
+    }
+
+    LaunchedEffect(book.id, selectedParagraph, scrollSignal) {
+        if (paragraphs.isNotEmpty() && selectedParagraph in paragraphs.indices) {
+            listState.scrollToItem(selectedParagraph + 2)
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
@@ -855,6 +966,39 @@ fun ReaderScreen(
                         Text("Importar libro PDF o TXT")
                     }
 
+                    if (hasPageHeaders) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = pageInput,
+                                onValueChange = { pageInput = it.filter { ch -> ch.isDigit() } },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                label = { Text("Ir a página (ej. 122)") }
+                            )
+                            Button(
+                                onClick = {
+                                    val targetPage = pageInput.toIntOrNull()
+                                    if (targetPage != null) {
+                                        val idx = paragraphs.indexOfFirst {
+                                            it.startsWith("[Página $targetPage ")
+                                        }
+                                        if (idx >= 0) {
+                                            onJumpToParagraph(idx)
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Ir")
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Row(
@@ -893,7 +1037,6 @@ fun ReaderScreen(
                 }
             }
         }
-
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = cardColor),
@@ -939,27 +1082,40 @@ fun ReaderScreen(
         }
 
         itemsIndexed(paragraphs) { index, paragraph ->
+            val isPageHeader = paragraph.startsWith("[Página ") && paragraph.endsWith("]")
             val isSelected = index == selectedParagraph && pastedText.isBlank()
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onSpeak(index) },
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isSelected) Color(0xFF1E293B) else cardColor
-                ),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+
+            if (isPageHeader) {
                 Text(
                     text = paragraph,
-                    color = textColor,
-                    fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.45f).sp,
-                    modifier = Modifier.padding(14.dp)
+                    color = Color(0xFF38BDF8),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp)
                 )
+            } else {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSpeak(index) },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isSelected) Color(0xFF1E3A5F) else cardColor
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = paragraph,
+                        color = textColor,
+                        fontSize = fontSize.sp,
+                        lineHeight = (fontSize * 1.45f).sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
             }
         }
     }
 }
+
 @Composable
 fun SearchScreen(
     query: String,
@@ -1034,8 +1190,31 @@ fun SearchScreen(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
+                        if (match.contextBefore.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "…${match.contextBefore}",
+                                color = subtle,
+                                fontSize = 13.sp,
+                                maxLines = 2
+                            )
+                        }
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = match.text, color = textColor, fontSize = 15.sp)
+                        Text(
+                            text = match.text,
+                            color = textColor,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (match.contextAfter.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "${match.contextAfter}…",
+                                color = subtle,
+                                fontSize = 13.sp,
+                                maxLines = 2
+                            )
+                        }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { onListen(match) }) {
@@ -1107,7 +1286,6 @@ fun LinksScreen(
             }
         )
     }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1363,4 +1541,3 @@ fun launchRecognition(context: Context, launcher: (Intent) -> Unit) {
         launcher(intent)
     }
 }
-
