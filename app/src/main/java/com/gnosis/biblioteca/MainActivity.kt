@@ -1,15 +1,10 @@
 package com.gnosis.biblioteca
 
 import android.Manifest
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -53,8 +48,18 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class LibraryTab(val title: String) {
     READER("Lector"),
@@ -261,14 +266,18 @@ fun cleanPdfPageText(raw: String): String {
 
 fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
     var fileName = "Documento Importado"
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-        if (nameIdx >= 0 && cursor.moveToFirst()) {
-            fileName = cursor.getString(nameIdx).substringBeforeLast(".")
+    if (uri.scheme == "file") {
+        fileName = File(uri.path.orEmpty()).name.substringBeforeLast(".")
+    } else {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (nameIdx >= 0 && cursor.moveToFirst()) {
+                fileName = cursor.getString(nameIdx).substringBeforeLast(".")
+            }
         }
     }
 
-    val mime = context.contentResolver.getType(uri).orEmpty()
+    val mime = if (uri.scheme == "file") "" else context.contentResolver.getType(uri).orEmpty()
     val lower = uri.toString().lowercase()
 
     if (mime == "application/pdf" || lower.endsWith(".pdf")) {
@@ -308,6 +317,130 @@ fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
         BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
     }.orEmpty()
     return fileName to text.trim()
+}
+
+private fun downloadAndExtractBook(
+    context: Context,
+    downloadUrl: String,
+    userAgent: String?,
+    contentDisposition: String?,
+    mimeType: String?
+): Pair<String, String> {
+    var currentUrl = URL(downloadUrl)
+    if (currentUrl.protocol !in setOf("http", "https")) {
+        throw IOException("El enlace de descarga no es HTTP o HTTPS.")
+    }
+
+    val directory = File(context.filesDir, "libros_descargados").apply {
+        if (!exists() && !mkdirs()) {
+            throw IOException("No se pudo crear la carpeta de libros.")
+        }
+        if (!isDirectory) throw IOException("La carpeta de libros no es válida.")
+    }
+
+    var responseDisposition: String? = null
+    var responseMimeType: String? = null
+    var temporaryFile: File? = null
+    var savedFile: File? = null
+    var connection: HttpURLConnection? = null
+
+    try {
+        var responseCode = -1
+        for (redirectCount in 0..10) {
+            connection = (currentUrl.openConnection() as? HttpURLConnection)
+                ?: throw IOException("No se pudo abrir la conexión de descarga.")
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 30_000
+            connection.requestMethod = "GET"
+            userAgent?.takeIf { it.isNotBlank() }?.let {
+                connection.setRequestProperty("User-Agent", it)
+            }
+            CookieManager.getInstance().getCookie(currentUrl.toExternalForm())
+                ?.takeIf { it.isNotBlank() }
+                ?.let { connection.setRequestProperty("Cookie", it) }
+
+            responseCode = connection.responseCode
+            if (responseCode in 300..399) {
+                val location = connection.getHeaderField("Location")
+                    ?: throw IOException("El servidor redirigió la descarga sin indicar destino.")
+                val redirectedUrl = URL(currentUrl, location)
+                if (redirectedUrl.protocol !in setOf("http", "https")) {
+                    throw IOException("El servidor redirigió a un protocolo no compatible.")
+                }
+                connection.disconnect()
+                if (redirectCount == 10) {
+                    throw IOException("La descarga excedió el límite de redirecciones.")
+                }
+                currentUrl = redirectedUrl
+                continue
+            }
+            if (responseCode !in 200..299) {
+                throw IOException("El servidor respondió con el código $responseCode.")
+            }
+
+            responseDisposition = connection.getHeaderField("Content-Disposition")
+            responseMimeType = connection.contentType?.substringBefore(";")
+            temporaryFile = File.createTempFile("libro-", ".part", directory)
+            connection.inputStream.use { input ->
+                FileOutputStream(temporaryFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            connection.disconnect()
+            break
+        }
+        if (responseCode !in 200..299 || temporaryFile == null) {
+            throw IOException("No se pudo completar la descarga.")
+        }
+        if (temporaryFile.length() == 0L) {
+            throw IOException("El servidor entregó un archivo vacío.")
+        }
+
+        val effectiveMimeType = responseMimeType ?: mimeType
+        val guessedName = URLUtil.guessFileName(
+            currentUrl.toExternalForm(),
+            responseDisposition ?: contentDisposition,
+            effectiveMimeType
+        )
+        val safeName = guessedName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim(' ', '.')
+            .ifBlank { "libro_descargado" }
+        val extension = safeName.substringAfterLast('.', "").lowercase()
+        if (extension !in setOf("pdf", "txt")) {
+            throw IOException("Formato no compatible. Descarga un libro PDF o TXT.")
+        }
+
+        val suffix = safeName.substringAfterLast('.', "")
+        val base = safeName.substringBeforeLast('.', safeName).take(150)
+            .ifBlank { "libro_descargado" }
+        val fileName = "$base.$suffix"
+        var candidate = File(directory, fileName)
+        var duplicate = 2
+        while (candidate.exists()) {
+            candidate = File(directory, "$base ($duplicate).$suffix")
+            duplicate++
+        }
+        if (!temporaryFile.renameTo(candidate)) {
+            throw IOException("No se pudo guardar el libro en el almacenamiento privado.")
+        }
+        savedFile = candidate
+
+        val (title, extractedText) = extractTextFromUri(context, Uri.fromFile(candidate))
+        if (extractedText.isBlank() || extractedText.startsWith("Error al leer el PDF")) {
+            throw IOException("No se pudo leer el libro descargado.")
+        }
+        return title.ifBlank { base } to extractedText
+    } catch (exception: Exception) {
+        savedFile?.delete()
+        throw exception
+    } finally {
+        connection?.disconnect()
+        temporaryFile?.delete()
+    }
 }
 
 class GnosisRepository(private val books: List<Book>) {
@@ -443,6 +576,7 @@ fun defaultBooks(): List<Book> = listOf(
 @Composable
 fun GnosisLibraryApp() {
     val context = LocalContext.current
+    val downloadScope = rememberCoroutineScope()
     var allBooks by remember {
         mutableStateOf(StorageHelper.loadCustomBooks(context) + defaultBooks())
     }
@@ -462,66 +596,17 @@ fun GnosisLibraryApp() {
     var speaking by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
     var autoAdvance by remember { mutableStateOf(false) }
+    var speechText by remember { mutableStateOf("") }
+    var speechOffset by remember { mutableIntStateOf(0) }
+    var speechOffsetBase by remember { mutableIntStateOf(0) }
+    var speechUtteranceId by remember { mutableStateOf("") }
+    var utteranceSequence by remember { mutableIntStateOf(0) }
 
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<PassageMatch>>(emptyList()) }
     var bookmarks by remember { mutableStateOf(StorageHelper.loadBookmarks(context)) }
     var webUrl by remember { mutableStateOf(bookmarks.firstOrNull()?.url ?: "https://google.com") }
     var notes by remember { mutableStateOf(StorageHelper.loadNotes(context)) }
-    val pendingDownloads = remember { mutableStateMapOf<Long, String>() }
-    val latestAllBooks by rememberUpdatedState(allBooks)
-    val handleDownloadComplete by rememberUpdatedState<(Long) -> Unit> { downloadId ->
-        val fileName = pendingDownloads.remove(downloadId) ?: return@rememberUpdatedState
-        if (!fileName.endsWith(".pdf", ignoreCase = true)) return@rememberUpdatedState
-
-        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val downloadedUri = downloadManager.getUriForDownloadedFile(downloadId)
-        if (downloadedUri == null) {
-            Toast.makeText(context, "No se pudo completar la descarga.", Toast.LENGTH_SHORT).show()
-            return@rememberUpdatedState
-        }
-
-        val (title, extractedText) = extractTextFromUri(context, downloadedUri)
-        if (extractedText.isBlank()) {
-            Toast.makeText(context, "No se pudo leer el libro descargado.", Toast.LENGTH_SHORT).show()
-            return@rememberUpdatedState
-        }
-
-        val newBook = Book(
-            id = "downloaded_${downloadId}",
-            title = title.ifBlank { fileName.substringBeforeLast(".") },
-            author = "Archivo Descargado",
-            category = "PDF / Texto",
-            content = extractedText,
-            isCustom = true
-        )
-        val updated = listOf(newBook) + latestAllBooks
-        allBooks = updated
-        StorageHelper.saveCustomBooks(context, updated)
-        selectedBook = newBook
-        selectedParagraph = 0
-        scrollSignal++
-        selectedTab = LibraryTab.READER
-        Toast.makeText(context, "Libro agregado al Lector", Toast.LENGTH_SHORT).show()
-    }
-
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(receiverContext: Context, intent: Intent) {
-                if (intent.action == DownloadManager.ACTION_DOWNLOAD_COMPLETE) {
-                    val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                    if (downloadId != -1L) handleDownloadComplete(downloadId)
-                }
-            }
-        }
-        ContextCompat.registerReceiver(
-            context,
-            receiver,
-            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        onDispose { context.unregisterReceiver(receiver) }
-    }
 
     val bgColor = Color(0xFF0E1116)
     val cardColor = Color(0xFF171C24)
@@ -534,6 +619,34 @@ fun GnosisLibraryApp() {
     val autoAdvanceState by rememberUpdatedState(autoAdvance)
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
     val ttsState by rememberUpdatedState(tts)
+
+    fun registerImportedBook(title: String, extractedText: String, author: String, id: String) {
+        autoAdvance = false
+        tts?.stop()
+        speaking = false
+        paused = false
+        speechText = ""
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = ""
+        val newBook = Book(
+            id = id,
+            title = title,
+            author = author,
+            category = "PDF / Texto",
+            content = extractedText,
+            isCustom = true
+        )
+        val updated = listOf(newBook) + allBooks
+        allBooks = updated
+        StorageHelper.saveCustomBooks(context, updated)
+        selectedBook = newBook
+        selectedParagraph = 0
+        scrollSignal++
+        pastedText = ""
+        latestPastedText = ""
+        selectedTab = LibraryTab.READER
+    }
 
     fun speakFromIndex(index: Int) {
         val paras = currentBookState.paragraphs()
@@ -551,7 +664,11 @@ fun GnosisLibraryApp() {
         selectedParagraph = target
         scrollSignal++
         autoAdvance = true
-        speakParagraph(ttsState, paras[target], "reader-$target")
+        speechText = cleanSpeechText(paras[target])
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = "reader-$target-${utteranceSequence++}"
+        speakParagraph(ttsState, speechText, speechUtteranceId)
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
@@ -560,23 +677,12 @@ fun GnosisLibraryApp() {
         if (uri != null) {
             val (title, extractedText) = extractTextFromUri(context, uri)
             if (extractedText.isNotBlank()) {
-                val newBook = Book(
-                    id = "custom_${System.currentTimeMillis()}",
-                    title = title,
-                    author = "Archivo Importado",
-                    category = "PDF / Texto",
-                    content = extractedText,
-                    isCustom = true
+                registerImportedBook(
+                    title,
+                    extractedText,
+                    "Archivo Importado",
+                    "custom_${System.currentTimeMillis()}"
                 )
-                val updated = listOf(newBook) + allBooks
-                allBooks = updated
-                StorageHelper.saveCustomBooks(context, updated)
-                selectedBook = newBook
-                selectedParagraph = 0
-                scrollSignal++
-                pastedText = ""
-                latestPastedText = ""
-                selectedTab = LibraryTab.READER
             }
         }
     }
@@ -613,13 +719,18 @@ fun GnosisLibraryApp() {
                 }
                 engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
                         speaking = true
                         paused = false
                     }
 
                     override fun onDone(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
                         speaking = false
                         paused = false
+                        speechText = ""
+                        speechOffset = 0
+                        speechOffsetBase = 0
                         if (autoAdvanceState && utteranceId?.startsWith("reader-") == true) {
                             val nextIndex = currentParagraphState + 1
                             if (nextIndex < currentBookState.paragraphs().size) {
@@ -632,9 +743,33 @@ fun GnosisLibraryApp() {
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
                         speaking = false
                         paused = false
                         autoAdvance = false
+                        speechText = ""
+                        speechOffset = 0
+                        speechOffsetBase = 0
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId == speechUtteranceId && !paused) {
+                            speaking = false
+                            speechText = ""
+                            speechOffset = 0
+                            speechOffsetBase = 0
+                        }
+                    }
+
+                    override fun onRangeStart(
+                        utteranceId: String?,
+                        start: Int,
+                        end: Int,
+                        frame: Int
+                    ) {
+                        if (utteranceId == speechUtteranceId) {
+                            speechOffset = (speechOffsetBase + start).coerceIn(0, speechText.length)
+                        }
                     }
                 })
                 tts = engine
@@ -653,6 +788,52 @@ fun GnosisLibraryApp() {
         tts?.setPitch(speechPitch)
     }
 
+    fun pauseResumeSpeech() {
+        if (speaking) {
+            speaking = false
+            paused = true
+            tts?.stop()
+        } else if (paused) {
+            val resumeOffset = speechOffset.coerceIn(0, speechText.length)
+            val remainingText = speechText.substring(resumeOffset)
+            if (remainingText.isNotBlank()) {
+                speechOffsetBase = resumeOffset
+                speechUtteranceId = if (speechUtteranceId.startsWith("reader-")) {
+                    "reader-$selectedParagraph-${utteranceSequence++}"
+                } else {
+                    "pasted-text-${utteranceSequence++}"
+                }
+                paused = false
+                speaking = true
+                speakParagraph(tts, remainingText, speechUtteranceId)
+            } else if (speechUtteranceId.startsWith("reader-")) {
+                speakFromIndex(selectedParagraph + 1)
+            } else {
+                paused = false
+            }
+        } else if (latestPastedText.isNotBlank()) {
+            autoAdvance = false
+            speechText = cleanSpeechText(latestPastedText)
+            speechOffset = 0
+            speechOffsetBase = 0
+            speechUtteranceId = "pasted-text-${utteranceSequence++}"
+            speakParagraph(tts, speechText, speechUtteranceId)
+        } else {
+            speakFromIndex(selectedParagraph)
+        }
+    }
+
+    fun stopSpeech() {
+        autoAdvance = false
+        tts?.stop()
+        speaking = false
+        paused = false
+        speechText = ""
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = ""
+    }
+
     Scaffold(
         containerColor = bgColor,
         topBar = {
@@ -668,20 +849,33 @@ fun GnosisLibraryApp() {
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = cardColor) {
-                LibraryTab.entries.forEach { tab ->
-                    val icon = when (tab) {
-                        LibraryTab.READER -> Icons.Default.MenuBook
-                        LibraryTab.SEARCH -> Icons.Default.Search
-                        LibraryTab.LINKS -> Icons.Default.Language
-                        LibraryTab.NOTES -> Icons.Default.EditNote
-                    }
-                    NavigationBarItem(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        icon = { Icon(icon, contentDescription = tab.title) },
-                        label = { Text(tab.title) }
+            Column {
+                if (selectedTab == LibraryTab.READER && (speaking || paused)) {
+                    SpeechMiniPlayer(
+                        speaking = speaking,
+                        paused = paused,
+                        cardColor = cardColor,
+                        textColor = textColor,
+                        subtleText = subtleText,
+                        onPauseResume = ::pauseResumeSpeech,
+                        onStop = ::stopSpeech
                     )
+                }
+                NavigationBar(containerColor = cardColor) {
+                    LibraryTab.entries.forEach { tab ->
+                        val icon = when (tab) {
+                            LibraryTab.READER -> Icons.Default.MenuBook
+                            LibraryTab.SEARCH -> Icons.Default.Search
+                            LibraryTab.LINKS -> Icons.Default.Language
+                            LibraryTab.NOTES -> Icons.Default.EditNote
+                        }
+                        NavigationBarItem(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            icon = { Icon(icon, contentDescription = tab.title) },
+                            label = { Text(tab.title) }
+                        )
+                    }
                 }
             }
         }
@@ -748,10 +942,7 @@ fun GnosisLibraryApp() {
                     onRateChange = { speechRate = it },
                     onPitchChange = { speechPitch = it },
                     onChooseBook = {
-                        autoAdvance = false
-                        tts?.stop()
-                        speaking = false
-                        paused = false
+                        stopSpeech()
                         selectedBook = it
                         selectedParagraph = 0
                         scrollSignal++
@@ -766,32 +957,19 @@ fun GnosisLibraryApp() {
                     onSpeak = { index ->
                         if (latestPastedText.isNotBlank()) {
                             autoAdvance = false
-                            speakParagraph(tts, latestPastedText, "pasted-text")
+                            speechText = cleanSpeechText(latestPastedText)
+                            speechOffset = 0
+                            speechOffsetBase = 0
+                            speechUtteranceId = "pasted-text-${utteranceSequence++}"
+                            speakParagraph(tts, speechText, speechUtteranceId)
                         } else {
                             speakFromIndex(index)
                         }
                     },
                     onPauseResume = {
-                        if (speaking) {
-                            autoAdvance = false
-                            tts?.stop()
-                            speaking = false
-                            paused = true
-                        } else {
-                            if (latestPastedText.isNotBlank()) {
-                                autoAdvance = false
-                                speakParagraph(tts, latestPastedText, "pasted-text")
-                            } else {
-                                speakFromIndex(selectedParagraph)
-                            }
-                        }
+                        pauseResumeSpeech()
                     },
-                    onStop = {
-                        autoAdvance = false
-                        tts?.stop()
-                        speaking = false
-                        paused = false
-                    }
+                    onStop = ::stopSpeech
                 )
                 LibraryTab.SEARCH -> SearchScreen(
                     query = query,
@@ -842,6 +1020,7 @@ fun GnosisLibraryApp() {
 
                 LibraryTab.LINKS -> LinksScreen(
                     url = webUrl,
+                    downloadScope = downloadScope,
                     onUrlChange = { webUrl = it },
                     bookmarks = bookmarks,
                     onSaveBookmark = { title, link ->
@@ -861,8 +1040,14 @@ fun GnosisLibraryApp() {
                         bookmarks = updated
                         StorageHelper.saveBookmarks(context, updated)
                     },
-                    onDownloadQueued = { downloadId, fileName ->
-                        pendingDownloads[downloadId] = fileName
+                    onBookDownloaded = { title, extractedText ->
+                        registerImportedBook(
+                            title,
+                            extractedText,
+                            "Archivo Descargado",
+                            "downloaded_${System.currentTimeMillis()}"
+                        )
+                        Toast.makeText(context, "Libro listo para leer", Toast.LENGTH_SHORT).show()
                     },
                     cardColor = cardColor,
                     textColor = textColor,
@@ -901,6 +1086,41 @@ fun GnosisLibraryApp() {
         }
     }
 }
+@Composable
+fun SpeechMiniPlayer(
+    speaking: Boolean,
+    paused: Boolean,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onPauseResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(cardColor)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = if (paused) "En pausa" else "Leyendo...",
+            color = if (speaking) textColor else subtleText,
+            modifier = Modifier.weight(1f),
+            fontWeight = FontWeight.SemiBold
+        )
+        OutlinedButton(onClick = onPauseResume) {
+            Text(if (speaking) "Pausar" else "Reanudar")
+        }
+        OutlinedButton(onClick = onStop) {
+            Icon(Icons.Default.Stop, contentDescription = "Detener locución")
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("Detener")
+        }
+    }
+}
+
 @Composable
 fun ReaderScreen(
     book: Book,
@@ -950,6 +1170,7 @@ fun ReaderScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
+        contentPadding = PaddingValues(bottom = if (speaking || paused) 84.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -1300,11 +1521,12 @@ fun SearchScreen(
 @Composable
 fun LinksScreen(
     url: String,
+    downloadScope: CoroutineScope,
     onUrlChange: (String) -> Unit,
     bookmarks: List<SavedBookmark>,
     onSaveBookmark: (String, String) -> Unit,
     onDeleteBookmark: (SavedBookmark) -> Unit,
-    onDownloadQueued: (Long, String) -> Unit,
+    onBookDownloaded: (String, String) -> Unit,
     cardColor: Color,
     textColor: Color,
     subtleText: Color,
@@ -1499,38 +1721,41 @@ fun LinksScreen(
                         settings.domStorageEnabled = true
                         settings.defaultTextEncodingName = "ISO-8859-1"
                         setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
-                            val fileName = URLUtil.guessFileName(
-                                downloadUrl,
-                                contentDisposition,
-                                mimeType
-                            )
-                            val request = DownloadManager.Request(Uri.parse(downloadUrl)).apply {
-                                setTitle(fileName)
-                                setDescription("Descargando archivo")
-                                setNotificationVisibility(
-                                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                                )
-                                setDestinationInExternalPublicDir(
-                                    Environment.DIRECTORY_DOWNLOADS,
-                                    fileName
-                                )
-                                userAgent?.takeIf { it.isNotBlank() }?.let {
-                                    addRequestHeader("User-Agent", it)
+                            downloadScope.launch {
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        ctx,
+                                        "Descargando libro...",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
-                                CookieManager.getInstance().getCookie(downloadUrl)
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?.let { addRequestHeader("Cookie", it) }
-                                mimeType?.takeIf { it.isNotBlank() }?.let { setMimeType(it) }
+                                try {
+                                    val (title, extractedText) = withContext(Dispatchers.IO) {
+                                        downloadAndExtractBook(
+                                            ctx,
+                                            downloadUrl,
+                                            userAgent,
+                                            contentDisposition,
+                                            mimeType
+                                        )
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        onBookDownloaded(title, extractedText)
+                                    }
+                                } catch (exception: Exception) {
+                                    if (exception is CancellationException) throw exception
+                                    val reason = exception.localizedMessage
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "Error de red desconocido."
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            ctx,
+                                            "No se pudo descargar el libro: $reason",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
                             }
-                            val downloadManager =
-                                ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                            val downloadId = downloadManager.enqueue(request)
-                            onDownloadQueued(downloadId, fileName)
-                            Toast.makeText(
-                                ctx,
-                                "Descargando $fileName...",
-                                Toast.LENGTH_SHORT
-                            ).show()
                         }
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, loadedUrl: String?) {
@@ -1653,8 +1878,10 @@ fun NotesScreen(
     }
 }
 
+fun cleanSpeechText(text: String): String = text.trim()
+
 fun speakParagraph(tts: TextToSpeech?, text: String, utteranceId: String) {
-    val clean = text.trim()
+    val clean = cleanSpeechText(text)
     if (clean.isEmpty() || tts == null) return
     val params = Bundle().apply {
         putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
