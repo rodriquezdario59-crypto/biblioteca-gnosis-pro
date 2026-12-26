@@ -12,6 +12,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1248,6 +1249,12 @@ fun LinksScreen(
     var showBookmarksMenu by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
     var bookmarkTitle by remember { mutableStateOf("") }
+    var webView by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = canGoBack) {
+        webView?.takeIf { it.canGoBack() }?.goBack()
+    }
 
     if (showSaveDialog) {
         AlertDialog(
@@ -1375,6 +1382,15 @@ fun LinksScreen(
                 }
             }
 
+            OutlinedButton(
+                onClick = { webView?.takeIf { it.canGoBack() }?.goBack() },
+                enabled = canGoBack
+            ) {
+                Icon(Icons.Default.ArrowBack, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Atrás")
+            }
+
             Button(
                 onClick = {
                     bookmarkTitle = ""
@@ -1396,10 +1412,13 @@ fun LinksScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     WebView(ctx).apply {
+                        webView = this
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.defaultTextEncodingName = "ISO-8859-1"
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                canGoBack = view?.canGoBack() == true
                                 if (!loadedUrl.isNullOrBlank()) {
                                     currentLoadedUrl = loadedUrl
                                     inputUrl = loadedUrl
