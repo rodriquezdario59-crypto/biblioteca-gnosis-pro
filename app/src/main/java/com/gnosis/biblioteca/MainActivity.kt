@@ -2,6 +2,7 @@ package com.gnosis.biblioteca
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
