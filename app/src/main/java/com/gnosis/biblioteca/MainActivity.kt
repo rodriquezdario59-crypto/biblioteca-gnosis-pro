@@ -1,16 +1,23 @@
 package com.gnosis.biblioteca
 
 import android.Manifest
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -460,6 +468,60 @@ fun GnosisLibraryApp() {
     var bookmarks by remember { mutableStateOf(StorageHelper.loadBookmarks(context)) }
     var webUrl by remember { mutableStateOf(bookmarks.firstOrNull()?.url ?: "https://google.com") }
     var notes by remember { mutableStateOf(StorageHelper.loadNotes(context)) }
+    val pendingDownloads = remember { mutableStateMapOf<Long, String>() }
+    val latestAllBooks by rememberUpdatedState(allBooks)
+    val handleDownloadComplete by rememberUpdatedState<(Long) -> Unit> { downloadId ->
+        val fileName = pendingDownloads.remove(downloadId) ?: return@rememberUpdatedState
+        if (!fileName.endsWith(".pdf", ignoreCase = true)) return@rememberUpdatedState
+
+        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val downloadedUri = downloadManager.getUriForDownloadedFile(downloadId)
+        if (downloadedUri == null) {
+            Toast.makeText(context, "No se pudo completar la descarga.", Toast.LENGTH_SHORT).show()
+            return@rememberUpdatedState
+        }
+
+        val (title, extractedText) = extractTextFromUri(context, downloadedUri)
+        if (extractedText.isBlank()) {
+            Toast.makeText(context, "No se pudo leer el libro descargado.", Toast.LENGTH_SHORT).show()
+            return@rememberUpdatedState
+        }
+
+        val newBook = Book(
+            id = "downloaded_${downloadId}",
+            title = title.ifBlank { fileName.substringBeforeLast(".") },
+            author = "Archivo Descargado",
+            category = "PDF / Texto",
+            content = extractedText,
+            isCustom = true
+        )
+        val updated = listOf(newBook) + latestAllBooks
+        allBooks = updated
+        StorageHelper.saveCustomBooks(context, updated)
+        selectedBook = newBook
+        selectedParagraph = 0
+        scrollSignal++
+        selectedTab = LibraryTab.READER
+        Toast.makeText(context, "Libro agregado al Lector", Toast.LENGTH_SHORT).show()
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                if (intent.action == DownloadManager.ACTION_DOWNLOAD_COMPLETE) {
+                    val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                    if (downloadId != -1L) handleDownloadComplete(downloadId)
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
 
     val bgColor = Color(0xFF0E1116)
     val cardColor = Color(0xFF171C24)
@@ -798,6 +860,9 @@ fun GnosisLibraryApp() {
                         val updated = bookmarks.filterNot { it.url == bm.url }
                         bookmarks = updated
                         StorageHelper.saveBookmarks(context, updated)
+                    },
+                    onDownloadQueued = { downloadId, fileName ->
+                        pendingDownloads[downloadId] = fileName
                     },
                     cardColor = cardColor,
                     textColor = textColor,
@@ -1239,6 +1304,7 @@ fun LinksScreen(
     bookmarks: List<SavedBookmark>,
     onSaveBookmark: (String, String) -> Unit,
     onDeleteBookmark: (SavedBookmark) -> Unit,
+    onDownloadQueued: (Long, String) -> Unit,
     cardColor: Color,
     textColor: Color,
     subtleText: Color,
@@ -1336,11 +1402,17 @@ fun LinksScreen(
             Box(modifier = Modifier.weight(1f)) {
                 OutlinedButton(
                     onClick = { showBookmarksMenu = true },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Icon(Icons.Default.Bookmarks, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Páginas guardadas (${bookmarks.size})")
+                    Text(
+                        "Guardadas (${bookmarks.size})",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 DropdownMenu(
                     expanded = showBookmarksMenu,
@@ -1384,22 +1456,32 @@ fun LinksScreen(
 
             OutlinedButton(
                 onClick = { webView?.takeIf { it.canGoBack() }?.goBack() },
-                enabled = canGoBack
+                modifier = Modifier.weight(1f),
+                enabled = canGoBack,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Icon(Icons.Default.ArrowBack, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("Atrás")
+                Text("Atrás", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
 
             Button(
                 onClick = {
                     bookmarkTitle = ""
                     showSaveDialog = true
-                }
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Icon(Icons.Default.BookmarkAdd, contentDescription = null)
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("Guardar", color = accentColor)
+                Text(
+                    "Guardar",
+                    color = accentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -1416,6 +1498,40 @@ fun LinksScreen(
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.defaultTextEncodingName = "ISO-8859-1"
+                        setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
+                            val fileName = URLUtil.guessFileName(
+                                downloadUrl,
+                                contentDisposition,
+                                mimeType
+                            )
+                            val request = DownloadManager.Request(Uri.parse(downloadUrl)).apply {
+                                setTitle(fileName)
+                                setDescription("Descargando archivo")
+                                setNotificationVisibility(
+                                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                                )
+                                setDestinationInExternalPublicDir(
+                                    Environment.DIRECTORY_DOWNLOADS,
+                                    fileName
+                                )
+                                userAgent?.takeIf { it.isNotBlank() }?.let {
+                                    addRequestHeader("User-Agent", it)
+                                }
+                                CookieManager.getInstance().getCookie(downloadUrl)
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { addRequestHeader("Cookie", it) }
+                                mimeType?.takeIf { it.isNotBlank() }?.let { setMimeType(it) }
+                            }
+                            val downloadManager =
+                                ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                            val downloadId = downloadManager.enqueue(request)
+                            onDownloadQueued(downloadId, fileName)
+                            Toast.makeText(
+                                ctx,
+                                "Descargando $fileName...",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                                 canGoBack = view?.canGoBack() == true
