@@ -1298,6 +1298,534 @@ fun ReaderScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.VolumeUp, contentDescription = null)
+data class ChapterEntry(
+    val title: String,
+    val paragraphIndex: Int,
+    val pageLabel: String = ""
+)
+
+fun extractChaptersFromBook(paragraphs: List<String>): List<ChapterEntry> {
+    if (paragraphs.isEmpty()) return emptyList()
+
+    val pageIndexMap = mutableMapOf<Int, Int>()
+    var currentPageNum: Int? = null
+    val paragraphPageMap = IntArray(paragraphs.size) { -1 }
+
+    paragraphs.forEachIndexed { idx, p ->
+        if (p.startsWith("[Página ") && p.endsWith("]")) {
+            val num = p.removePrefix("[Página ").substringBefore(" ").toIntOrNull()
+            if (num != null) {
+                currentPageNum = num
+                pageIndexMap.putIfAbsent(num, idx)
+            }
+        }
+        paragraphPageMap[idx] = currentPageNum ?: -1
+    }
+
+    val results = mutableListOf<ChapterEntry>()
+    val seenTitles = mutableSetOf<String>()
+
+    val tocLineRegex = Regex("""^(.{4,95}?)[\s.\-·_]{2,}(\d{1,4})\s*$""")
+    var inTocSection = false
+
+    paragraphs.forEachIndexed { idx, raw ->
+        if (raw.startsWith("[Página ") && raw.endsWith("]")) return@forEachIndexed
+        val line = raw.trim()
+        val lower = line.lowercase()
+
+        if (lower == "índice" || lower == "indice" || lower == "contenido" ||
+            lower == "sumario" || lower == "tabla de contenido" || lower == "tabla de contenidos"
+        ) {
+            inTocSection = true
+            if (seenTitles.add("indice_inicio")) {
+                val pNum = paragraphPageMap[idx]
+                results.add(
+                    ChapterEntry(
+                        title = "📑 Índice del libro",
+                        paragraphIndex = idx,
+                        pageLabel = if (pNum > 0) "Pág. $pNum" else ""
+                    )
+                )
+            }
+            return@forEachIndexed
+        }
+
+        val tocMatch = tocLineRegex.find(line)
+        if (tocMatch != null) {
+            val chapterTitle = tocMatch.groupValues[1].trim().trimEnd('.', '-', '·', '_')
+            val targetPage = tocMatch.groupValues[2].toIntOrNull()
+            if (chapterTitle.length >= 3 && targetPage != null && pageIndexMap.containsKey(targetPage)) {
+                val key = "${chapterTitle.lowercase()}_$targetPage"
+                if (seenTitles.add(key)) {
+                    results.add(
+                        ChapterEntry(
+                            title = chapterTitle,
+                            paragraphIndex = pageIndexMap[targetPage] ?: idx,
+                            pageLabel = "Pág. $targetPage"
+                        )
+                    )
+                }
+            }
+        } else if (inTocSection && line.length > 140) {
+            inTocSection = false
+        }
+    }
+
+    val headingRegex = Regex(
+        """^(cap[íi]tulo|lecci[óo]n|conferencia|tratado|parte|secci[óo]n|pr[óo]logo|introducci[óo]n|ep[íi]logo|prefacio|mensaje|c[áa]tedra)\b.*""",
+        RegexOption.IGNORE_CASE
+    )
+    val romanOrNumHeadingRegex = Regex("""^([IVXLCDM]{1,7}|[0-9]{1,3})[\.\-\)]\s+[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑa-záéíóúñ0-9\s,;:'"¿?¡!\-]{3,80}$""")
+
+    paragraphs.forEachIndexed { idx, raw ->
+        if (raw.startsWith("[Página ") && raw.endsWith("]")) return@forEachIndexed
+        val line = raw.trim()
+        if (line.length !in 4..95) return@forEachIndexed
+        if (tocLineRegex.matches(line)) return@forEachIndexed
+
+        val isAllCapsTitle = line.length in 5..75 &&
+            line == line.uppercase() &&
+            line.any { it.isLetter() } &&
+            !line.endsWith(".") &&
+            !line.endsWith(",")
+
+        if (headingRegex.matches(line) || romanOrNumHeadingRegex.matches(line) || isAllCapsTitle) {
+            val pNum = paragraphPageMap[idx]
+            val normKey = line.lowercase().take(40)
+            if (seenTitles.add(normKey)) {
+                results.add(
+                    ChapterEntry(
+                        title = line,
+                        paragraphIndex = idx,
+                        pageLabel = if (pNum > 0) "Pág. $pNum" else "Párr. ${idx + 1}"
+                    )
+                )
+            }
+        }
+    }
+
+    return results
+}
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReaderScreen(
+    book: Book,
+    selectedParagraph: Int,
+    scrollSignal: Int,
+    pastedText: String,
+    onPastedTextChange: (String) -> Unit,
+    onSavePastedAsBook: (String) -> Unit,
+    onImportFile: () -> Unit,
+    onDeleteCustomBook: (Book) -> Unit,
+    fontSize: Float,
+    speechRate: Float,
+    speechPitch: Float,
+    speaking: Boolean,
+    paused: Boolean,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onFontChange: (Float) -> Unit,
+    onRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit,
+    onChooseBook: (Book) -> Unit,
+    onJumpToParagraph: (Int) -> Unit,
+    availableBooks: List<Book>,
+    onSpeak: (Int) -> Unit,
+    onPauseResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    val paragraphs = remember(book) { book.paragraphs() }
+    val chapters = remember(book) { extractChaptersFromBook(paragraphs) }
+    var showBookMenu by remember { mutableStateOf(false) }
+    var showIndexDialog by remember { mutableStateOf(false) }
+    var bookSearchQuery by remember { mutableStateOf("") }
+    var chapterSearchQuery by remember { mutableStateOf("") }
+    var customBookTitle by remember { mutableStateOf("") }
+    var pageInput by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val filteredBooks = remember(availableBooks, bookSearchQuery) {
+        val q = bookSearchQuery.trim().lowercase()
+        if (q.isEmpty()) emptyList()
+        else availableBooks.filter {
+            it.title.lowercase().contains(q) ||
+                it.author.lowercase().contains(q) ||
+                it.category.lowercase().contains(q)
+        }
+    }
+
+    val filteredChapters = remember(chapters, chapterSearchQuery) {
+        val q = chapterSearchQuery.trim().lowercase()
+        if (q.isEmpty()) chapters
+        else chapters.filter {
+            it.title.lowercase().contains(q) || it.pageLabel.lowercase().contains(q)
+        }
+    }
+
+    val hasPageHeaders = remember(paragraphs) {
+        paragraphs.any { it.startsWith("[Página ") && it.endsWith("]") }
+    }
+
+    LaunchedEffect(book.id, selectedParagraph, scrollSignal) {
+        if (paragraphs.isNotEmpty() && selectedParagraph in paragraphs.indices) {
+            listState.scrollToItem(selectedParagraph + 2)
+        }
+    }
+
+    if (showIndexDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showIndexDialog = false
+                chapterSearchQuery = ""
+            },
+            containerColor = cardColor,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Índice de Capítulos",
+                        color = textColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Text(
+                        text = book.title,
+                        color = subtleText,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = chapterSearchQuery,
+                        onValueChange = { chapterSearchQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Filtrar capítulo o página...") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            if (chapterSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { chapterSearchQuery = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Limpiar")
+                                }
+                            }
+                        }
+                    )
+
+                    if (filteredChapters.isEmpty()) {
+                        Text(
+                            text = if (chapters.isEmpty()) {
+                                "No se detectaron capítulos automáticos en este archivo. Usa 'Ir a página' o el buscador general."
+                            } else {
+                                "Ningún capítulo coincide con '$chapterSearchQuery'."
+                            },
+                            color = subtleText,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(filteredChapters) { chapter ->
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onJumpToParagraph(chapter.paragraphIndex)
+                                            showIndexDialog = false
+                                            chapterSearchQuery = ""
+                                        },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = Color(0xFF0E1116)
+                                    ),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = chapter.title,
+                                            color = textColor,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (chapter.pageLabel.isNotEmpty()) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = chapter.pageLabel,
+                                                color = Color(0xFF38BDF8),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showIndexDialog = false
+                        chapterSearchQuery = ""
+                    }
+                ) {
+                    Text("Cerrar")
+                }
+            }
+        )
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        contentPadding = PaddingValues(bottom = if (speaking || paused) 84.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = cardColor),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    OutlinedTextField(
+                        value = bookSearchQuery,
+                        onValueChange = { bookSearchQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Buscar libro guardado...") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = "Buscar libro")
+                        },
+                        trailingIcon = {
+                            if (bookSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { bookSearchQuery = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Limpiar búsqueda")
+                                }
+                            }
+                        }
+                    )
+
+                    if (bookSearchQuery.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        if (filteredBooks.isEmpty()) {
+                            Text(
+                                text = "No hay libros guardados con ese nombre.",
+                                color = subtleText,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                        } else {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                filteredBooks.forEach { matchedBook ->
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                onChooseBook(matchedBook)
+                                                bookSearchQuery = ""
+                                            },
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = Color(0xFF0E1116)
+                                        ),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = matchedBook.title,
+                                                    color = textColor,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 14.sp
+                                                )
+                                                Text(
+                                                    text = "${matchedBook.author} · ${matchedBook.category}",
+                                                    color = subtleText,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            Text(
+                                                text = "Abrir",
+                                                color = Color(0xFF38BDF8),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = book.title,
+                                color = textColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                text = "${book.author} · ${book.category}",
+                                color = subtleText,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box {
+                                OutlinedButton(onClick = { showBookMenu = true }) {
+                                    Text("Libros (${availableBooks.size})")
+                                }
+                                DropdownMenu(
+                                    expanded = showBookMenu,
+                                    onDismissRequest = { showBookMenu = false }
+                                ) {
+                                    availableBooks.forEach { item ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = item.title,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    if (item.isCustom) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                onDeleteCustomBook(item)
+                                                                showBookMenu = false
+                                                            }
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Delete,
+                                                                contentDescription = "Eliminar"
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onClick = {
+                                                onChooseBook(item)
+                                                showBookMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    chapterSearchQuery = ""
+                                    showIndexDialog = true
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FormatListBulleted,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Índice (${chapters.size})")
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = onImportFile,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Importar libro PDF o TXT")
+                    }
+
+                    if (hasPageHeaders) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = pageInput,
+                                onValueChange = { pageInput = it.filter { ch -> ch.isDigit() } },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                label = { Text("Ir a página (ej. 122)") }
+                            )
+                            Button(
+                                onClick = {
+                                    val targetPage = pageInput.toIntOrNull()
+                                    if (targetPage != null) {
+                                        val idx = paragraphs.indexOfFirst {
+                                            it.startsWith("[Página $targetPage ")
+                                        }
+                                        if (idx >= 0) {
+                                            onJumpToParagraph(idx)
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Ir")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onSpeak(selectedParagraph) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.VolumeUp, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Leer")
                         }
@@ -1314,13 +1842,13 @@ fun ReaderScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    Text("Tamaño letra: ${fontSize.toInt()} sp", color = subtleText, fontSize = 12.sp)
-                    Slider(value = fontSize, onValueChange = onFontChange, valueRange = 13f..26f)
+                    Text("Tamaño letra: ${fontSize.toInt()} sp", color = subtleText, fontSize = 13.sp)
+                    Slider(value = fontSize, onValueChange = onFontChange, valueRange = 13f..28f)
 
-                    Text("Velocidad voz: ${"%.1f".format(speechRate)}x", color = subtleText, fontSize = 12.sp)
+                    Text("Velocidad voz: ${"%.1f".format(speechRate)}x", color = subtleText, fontSize = 13.sp)
                     Slider(value = speechRate, onValueChange = onRateChange, valueRange = 0.6f..1.8f)
 
-                    Text("Tono voz: ${"%.1f".format(speechPitch)}", color = subtleText, fontSize = 12.sp)
+                    Text("Tono voz: ${"%.1f".format(speechPitch)}", color = subtleText, fontSize = 13.sp)
                     Slider(value = speechPitch, onValueChange = onPitchChange, valueRange = 0.7f..1.4f)
                 }
             }
@@ -1403,6 +1931,7 @@ fun ReaderScreen(
         }
     }
 }
+
 
 @Composable
 fun SearchScreen(
