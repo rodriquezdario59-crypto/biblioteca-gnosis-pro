@@ -113,7 +113,14 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFF0E1116)
                 ) {
-                    GnosisLibraryApp()
+                                        val context = LocalContext.current
+                    var isActivated by remember { mutableStateOf(isAppActivated(context)) }
+                    if (isActivated) {
+                        GnosisLibraryApp()
+                    } else {
+                        ActivationScreen(onActivated = { isActivated = true })
+                    }
+
                 }
             }
         }
