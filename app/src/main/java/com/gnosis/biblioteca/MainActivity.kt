@@ -2157,15 +2157,25 @@ fun NotesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        OutlinedButton(
-            onClick = onImportFile,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Default.UploadFile, contentDescription = null)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Importar libro PDF o TXT a la Biblioteca")
-        }
+        @Composable
+fun NotesScreen(
+    notes: List<NoteItem>,
+    currentBookTitle: String,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onImportFile: () -> Unit,
+    onAddNote: (String) -> Unit,
+    onDeleteNote: (Long) -> Unit
+) {
+    var draftNote by remember { mutableStateOf("") }
 
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         Text(
             text = "Notas de estudio · $currentBookTitle",
             color = subtleText,
@@ -2199,6 +2209,7 @@ fun NotesScreen(
                 fontSize = 14.sp
             )
         }
+
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(notes, key = { it.id }) { note ->
