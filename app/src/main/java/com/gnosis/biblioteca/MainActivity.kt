@@ -1,1 +1,2262 @@
-ja
+package com.gnosis.biblioteca
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.concurrent.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class LibraryTab(val title: String) {
+    READER("Lector"),
+    SEARCH("Buscar"),
+    LINKS("Enlaces"),
+    NOTES("Notas")
+}
+
+data class Book(
+    val id: String,
+    val title: String,
+    val author: String,
+    val category: String,
+    val content: String,
+    val isCustom: Boolean = false
+) {
+    fun paragraphs(): List<String> =
+        content.split("\n\n", "\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+}
+
+data class PassageMatch(
+    val book: Book,
+    val index: Int,
+    val text: String,
+    val contextBefore: String = "",
+    val contextAfter: String = "",
+    val pageLabel: String = ""
+)
+
+data class NoteItem(
+    val id: Long = System.currentTimeMillis(),
+    val bookTitle: String,
+    val content: String
+)
+
+data class SavedBookmark(
+    val title: String,
+    val url: String
+)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        PDFBoxResourceLoader.init(applicationContext)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF0E1116)
+                ) {
+                    GnosisLibraryApp()
+                }
+            }
+        }
+    }
+}
+object StorageHelper {
+    private const val PREFS_NAME = "biblioteca_gnosis_prefs"
+    private const val KEY_BOOKS = "custom_books_json"
+    private const val KEY_BOOKMARKS = "saved_bookmarks_json"
+    private const val KEY_NOTES = "saved_notes_json"
+
+    fun loadCustomBooks(context: Context): List<Book> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BOOKS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                Book(
+                    id = obj.getString("id"),
+                    title = obj.getString("title"),
+                    author = obj.optString("author", "Importado"),
+                    category = obj.optString("category", "Biblioteca Personal"),
+                    content = obj.getString("content"),
+                    isCustom = true
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveCustomBooks(context: Context, books: List<Book>) {
+        val arr = JSONArray()
+        books.filter { it.isCustom }.forEach { book ->
+            arr.put(JSONObject().apply {
+                put("id", book.id)
+                put("title", book.title)
+                put("author", book.author)
+                put("category", book.category)
+                put("content", book.content)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_BOOKS, arr.toString()).apply()
+    }
+
+    fun loadBookmarks(context: Context): List<SavedBookmark> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_BOOKMARKS, null)
+        if (raw == null) {
+            return listOf(
+                SavedBookmark("Google", "https://google.com"),
+                SavedBookmark("Wikipedia Español", "https://wikipedia.org"),
+                SavedBookmark("Archive.org", "https://archive.org")
+            )
+        }
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                SavedBookmark(obj.getString("title"), obj.getString("url"))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveBookmarks(context: Context, list: List<SavedBookmark>) {
+        val arr = JSONArray()
+        list.forEach { bm ->
+            arr.put(JSONObject().apply {
+                put("title", bm.title)
+                put("url", bm.url)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_BOOKMARKS, arr.toString()).apply()
+    }
+
+    fun loadNotes(context: Context): List<NoteItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_NOTES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                NoteItem(
+                    id = obj.getLong("id"),
+                    bookTitle = obj.getString("bookTitle"),
+                    content = obj.getString("content")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveNotes(context: Context, notes: List<NoteItem>) {
+        val arr = JSONArray()
+        notes.forEach { note ->
+            arr.put(JSONObject().apply {
+                put("id", note.id)
+                put("bookTitle", note.bookTitle)
+                put("content", note.content)
+            })
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_NOTES, arr.toString()).apply()
+    }
+}
+fun cleanPdfPageText(raw: String): String {
+    val lines = raw.replace("\r\n", "\n")
+        .split("\n")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    if (lines.isEmpty()) return ""
+
+    val paragraphs = mutableListOf<String>()
+    val current = StringBuilder()
+
+    for (line in lines) {
+        if (current.isEmpty()) {
+            current.append(line)
+        } else {
+            val prevText = current.toString()
+            if (prevText.endsWith("-") && line.firstOrNull()?.isLowerCase() == true) {
+                current.deleteCharAt(current.length - 1)
+                current.append(line)
+            } else if (
+                prevText.endsWith(".") ||
+                prevText.endsWith(":") ||
+                prevText.endsWith("!") ||
+                prevText.endsWith("?") ||
+                prevText.endsWith("»")
+            ) {
+                paragraphs.add(prevText)
+                current.clear()
+                current.append(line)
+            } else {
+                current.append(" ").append(line)
+            }
+        }
+    }
+    if (current.isNotEmpty()) {
+        paragraphs.add(current.toString())
+    }
+    return paragraphs.joinToString("\n")
+}
+
+fun extractTextFromUri(context: Context, uri: Uri): Pair<String, String> {
+    var fileName = "Documento Importado"
+    if (uri.scheme == "file") {
+        fileName = File(uri.path.orEmpty()).name.substringBeforeLast(".")
+    } else {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (nameIdx >= 0 && cursor.moveToFirst()) {
+                fileName = cursor.getString(nameIdx).substringBeforeLast(".")
+            }
+        }
+    }
+
+    val mime = if (uri.scheme == "file") "" else context.contentResolver.getType(uri).orEmpty()
+    val lower = uri.toString().lowercase()
+
+    if (mime == "application/pdf" || lower.endsWith(".pdf")) {
+        return try {
+            PDFBoxResourceLoader.init(context.applicationContext)
+            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                PDDocument.load(inputStream).use { document ->
+                    val totalPages = document.numberOfPages
+                    val stripper = PDFTextStripper()
+                    val fullText = StringBuilder()
+
+                    for (page in 1..totalPages) {
+                        stripper.startPage = page
+                        stripper.endPage = page
+                        val cleanedPage = cleanPdfPageText(stripper.getText(document))
+                        if (cleanedPage.isNotEmpty()) {
+                            fullText.append("[Página $page de $totalPages]\n")
+                            fullText.append(cleanedPage)
+                            fullText.append("\n\n")
+                        }
+                    }
+
+                    val result = fullText.toString().trim()
+                    if (result.length > 20) {
+                        fileName to result
+                    } else {
+                        fileName to "Archivo PDF '$fileName' ($totalPages páginas). Este PDF contiene solo imágenes escaneadas sin capa de texto."
+                    }
+                }
+            } ?: (fileName to "")
+        } catch (e: Exception) {
+            fileName to "Error al leer el PDF '$fileName': ${e.localizedMessage ?: "formato no soportado"}"
+        }
+    }
+
+    val text = context.contentResolver.openInputStream(uri)?.use { input ->
+        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+    }.orEmpty()
+    return fileName to text.trim()
+}
+
+private fun downloadAndExtractBook(
+    context: Context,
+    downloadUrl: String,
+    userAgent: String?,
+    contentDisposition: String?,
+    mimeType: String?
+): Pair<String, String> {
+    var currentUrl = URL(downloadUrl)
+    if (currentUrl.protocol !in setOf("http", "https")) {
+        throw IOException("El enlace de descarga no es HTTP o HTTPS.")
+    }
+
+    val directory = File(context.filesDir, "libros_descargados").apply {
+        if (!exists() && !mkdirs()) {
+            throw IOException("No se pudo crear la carpeta de libros.")
+        }
+        if (!isDirectory) throw IOException("La carpeta de libros no es válida.")
+    }
+
+    var responseDisposition: String? = null
+    var responseMimeType: String? = null
+    var temporaryFile: File? = null
+    var savedFile: File? = null
+    var connection: HttpURLConnection? = null
+
+    try {
+        var responseCode = -1
+        for (redirectCount in 0..10) {
+            connection = (currentUrl.openConnection() as? HttpURLConnection)
+                ?: throw IOException("No se pudo abrir la conexión de descarga.")
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 30_000
+            connection.requestMethod = "GET"
+            userAgent?.takeIf { it.isNotBlank() }?.let {
+                connection.setRequestProperty("User-Agent", it)
+            }
+            CookieManager.getInstance().getCookie(currentUrl.toExternalForm())
+                ?.takeIf { it.isNotBlank() }
+                ?.let { connection.setRequestProperty("Cookie", it) }
+
+            responseCode = connection.responseCode
+            if (responseCode in 300..399) {
+                val location = connection.getHeaderField("Location")
+                    ?: throw IOException("El servidor redirigió la descarga sin indicar destino.")
+                val redirectedUrl = URL(currentUrl, location)
+                if (redirectedUrl.protocol !in setOf("http", "https")) {
+                    throw IOException("El servidor redirigió a un protocolo no compatible.")
+                }
+                connection.disconnect()
+                if (redirectCount == 10) {
+                    throw IOException("La descarga excedió el límite de redirecciones.")
+                }
+                currentUrl = redirectedUrl
+                continue
+            }
+            if (responseCode !in 200..299) {
+                throw IOException("El servidor respondió con el código $responseCode.")
+            }
+
+            responseDisposition = connection.getHeaderField("Content-Disposition")
+            responseMimeType = connection.contentType?.substringBefore(";")
+            temporaryFile = File.createTempFile("libro-", ".part", directory)
+            connection.inputStream.use { input ->
+                FileOutputStream(temporaryFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            connection.disconnect()
+            break
+        }
+        if (responseCode !in 200..299 || temporaryFile == null) {
+            throw IOException("No se pudo completar la descarga.")
+        }
+        if (temporaryFile.length() == 0L) {
+            throw IOException("El servidor entregó un archivo vacío.")
+        }
+
+        val effectiveMimeType = responseMimeType ?: mimeType
+        val guessedName = URLUtil.guessFileName(
+            currentUrl.toExternalForm(),
+            responseDisposition ?: contentDisposition,
+            effectiveMimeType
+        )
+        val safeName = guessedName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim(' ', '.')
+            .ifBlank { "libro_descargado" }
+        val extension = safeName.substringAfterLast('.', "").lowercase()
+        if (extension !in setOf("pdf", "txt")) {
+            throw IOException("Formato no compatible. Descarga un libro PDF o TXT.")
+        }
+
+        val suffix = safeName.substringAfterLast('.', "")
+        val base = safeName.substringBeforeLast('.', safeName).take(150)
+            .ifBlank { "libro_descargado" }
+        val fileName = "$base.$suffix"
+        var candidate = File(directory, fileName)
+        var duplicate = 2
+        while (candidate.exists()) {
+            candidate = File(directory, "$base ($duplicate).$suffix")
+            duplicate++
+        }
+        if (!temporaryFile.renameTo(candidate)) {
+            throw IOException("No se pudo guardar el libro en el almacenamiento privado.")
+        }
+        savedFile = candidate
+
+        val (title, extractedText) = extractTextFromUri(context, Uri.fromFile(candidate))
+        if (extractedText.isBlank() || extractedText.startsWith("Error al leer el PDF")) {
+            throw IOException("No se pudo leer el libro descargado.")
+        }
+        return title.ifBlank { base } to extractedText
+    } catch (exception: Exception) {
+        savedFile?.delete()
+        throw exception
+    } finally {
+        connection?.disconnect()
+        temporaryFile?.delete()
+    }
+}
+
+class GnosisRepository(private val books: List<Book>) {
+    private val stopWords = setOf(
+        "que", "qué", "como", "cómo", "cual", "cuál", "cuales", "cuáles",
+        "donde", "dónde", "cuando", "cuándo", "quien", "quién", "por", "para",
+        "con", "sin", "sobre", "entre", "hasta", "desde", "del", "las", "los",
+        "una", "uno", "unos", "unas", "esta", "este", "esto", "estos", "estas",
+        "ese", "esa", "eso", "esos", "esas", "son", "ser", "fue", "era", "hay",
+        "tiene", "tienen", "dice", "habla", "explica", "significa", "libro", "pdf"
+    )
+
+    private fun normalize(input: String): String {
+        return input.lowercase()
+            .replace("á", "a")
+            .replace("é", "e")
+            .replace("í", "i")
+            .replace("ó", "o")
+            .replace("ú", "u")
+            .replace("ü", "u")
+    }
+
+    fun search(query: String): List<PassageMatch> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+
+        val normClean = normalize(clean)
+        val keywords = normClean
+            .replace(Regex("[^a-z0-9ñ\\s]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 && it !in stopWords }
+            .distinct()
+
+        val scored = mutableListOf<Pair<Int, PassageMatch>>()
+
+        for (book in books) {
+            val paras = book.paragraphs()
+            var currentPage = ""
+            paras.forEachIndexed { idx, paragraph ->
+                if (paragraph.startsWith("[Página ") && paragraph.endsWith("]")) {
+                    currentPage = paragraph.removePrefix("[").removeSuffix("]")
+                    return@forEachIndexed
+                }
+
+                val normPara = normalize(paragraph)
+                var score = 0
+
+                if (normPara.contains(normClean)) {
+                    score += 100
+                }
+
+                if (keywords.isNotEmpty()) {
+                    val matchedWords = keywords.count { word -> normPara.contains(word) }
+                    if (matchedWords == keywords.size) {
+                        score += 50 + matchedWords * 10
+                    } else if (matchedWords > 0 && (keywords.size == 1 || matchedWords >= (keywords.size + 1) / 2)) {
+                        score += matchedWords * 10
+                    }
+                }
+
+                if (score > 0) {
+                    val before = paras.getOrNull(idx - 1)
+                        ?.takeUnless { it.startsWith("[Página ") }
+                        .orEmpty()
+                    val after = paras.getOrNull(idx + 1)
+                        ?.takeUnless { it.startsWith("[Página ") }
+                        .orEmpty()
+
+                    scored.add(
+                        score to PassageMatch(
+                            book = book,
+                            index = idx,
+                            text = paragraph,
+                            contextBefore = before,
+                            contextAfter = after,
+                            pageLabel = currentPage
+                        )
+                    )
+                }
+            }
+        }
+
+        return scored
+            .sortedByDescending { it.first }
+            .take(60)
+            .map { it.second }
+    }
+}
+
+fun defaultBooks(): List<Book> = listOf(
+    Book(
+        id = "meditacion",
+        title = "Ciencia de la Meditación",
+        author = "Biblioteca Gnóstica",
+        category = "Práctica Interior",
+        content = """
+            La meditación profunda comienza cuando la mente aprende a observar sin identificarse con los pensamientos pasajeros.
+
+            Al relajar el cuerpo físico y armonizar la respiración, la conciencia se libera gradualmente de la agitación mecánica.
+
+            En ese estado de quietud vigilante, la comprensión directa reemplaza al razonamiento superficial.
+        """.trimIndent()
+    ),
+    Book(
+        id = "autoconocimiento",
+        title = "Psicología del Autoconocimiento",
+        author = "Biblioteca Gnóstica",
+        category = "Psicología",
+        content = """
+            Conocerse a sí mismo exige autoobservación constante de instante en instante, en la vida práctica y cotidiana.
+
+            Cuando comprendemos el origen de una emoción negativa, esta pierde su fuerza mecánica sobre nuestra conducta.
+
+            El recuerdo de sí mismo en medio de las actividades cotidianas despierta la atención consciente.
+        """.trimIndent()
+    ),
+    Book(
+        id = "alquimia",
+        title = "Simbolismo y Transmutación",
+        author = "Biblioteca Gnóstica",
+        category = "Filosofía",
+        content = """
+            Los antiguos tratados alquímicos describen en lenguaje simbólico el refinamiento de las energías creadoras del ser humano.
+
+            La transmutación interior requiere disciplina, pureza de intención y equilibrio entre mente, emoción y voluntad.
+
+            Cada símbolo tradicional es una llave destinada a despertar facultades latentes en la conciencia.
+        """.trimIndent()
+    )
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GnosisLibraryApp() {
+    val context = LocalContext.current
+    val downloadScope = rememberCoroutineScope()
+    var allBooks by remember {
+        mutableStateOf(StorageHelper.loadCustomBooks(context) + defaultBooks())
+    }
+    val repository = remember(allBooks) { GnosisRepository(allBooks) }
+
+    var selectedTab by remember { mutableStateOf(LibraryTab.READER) }
+    var selectedBook by remember { mutableStateOf(allBooks.first()) }
+    var selectedParagraph by remember { mutableIntStateOf(0) }
+    var scrollSignal by remember { mutableIntStateOf(0) }
+    var pastedText by remember { mutableStateOf("") }
+    var latestPastedText by remember { mutableStateOf("") }
+
+    var readerFontSize by remember { mutableFloatStateOf(17f) }
+    var speechRate by remember { mutableFloatStateOf(1.0f) }
+    var speechPitch by remember { mutableFloatStateOf(1.0f) }
+
+    var speaking by remember { mutableStateOf(false) }
+    var paused by remember { mutableStateOf(false) }
+    var autoAdvance by remember { mutableStateOf(false) }
+    var speechText by remember { mutableStateOf("") }
+    var speechOffset by remember { mutableIntStateOf(0) }
+    var speechOffsetBase by remember { mutableIntStateOf(0) }
+    var speechUtteranceId by remember { mutableStateOf("") }
+    var utteranceSequence by remember { mutableIntStateOf(0) }
+
+    var query by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<PassageMatch>>(emptyList()) }
+    var bookmarks by remember { mutableStateOf(StorageHelper.loadBookmarks(context)) }
+    var webUrl by remember { mutableStateOf(bookmarks.firstOrNull()?.url ?: "https://google.com") }
+    var notes by remember { mutableStateOf(StorageHelper.loadNotes(context)) }
+
+    val bgColor = Color(0xFF0E1116)
+    val cardColor = Color(0xFF171C24)
+    val textColor = Color(0xFFF1F5F9)
+    val subtleText = Color(0xFF94A3B8)
+    val accentColor = Color(0xFF38BDF8)
+
+    val currentBookState by rememberUpdatedState(selectedBook)
+    val currentParagraphState by rememberUpdatedState(selectedParagraph)
+    val autoAdvanceState by rememberUpdatedState(autoAdvance)
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+    val ttsState by rememberUpdatedState(tts)
+
+    fun registerImportedBook(title: String, extractedText: String, author: String, id: String) {
+        autoAdvance = false
+        tts?.stop()
+        speaking = false
+        paused = false
+        speechText = ""
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = ""
+        val newBook = Book(
+            id = id,
+            title = title,
+            author = author,
+            category = "PDF / Texto",
+            content = extractedText,
+            isCustom = true
+        )
+        val updated = listOf(newBook) + allBooks
+        allBooks = updated
+        StorageHelper.saveCustomBooks(context, updated)
+        selectedBook = newBook
+        selectedParagraph = 0
+        scrollSignal++
+        pastedText = ""
+        latestPastedText = ""
+        selectedTab = LibraryTab.READER
+    }
+
+    fun speakFromIndex(index: Int) {
+        val paras = currentBookState.paragraphs()
+        if (paras.isEmpty()) return
+        var target = index.coerceIn(0, paras.lastIndex)
+        while (target < paras.size && paras[target].startsWith("[Página ") && paras[target].endsWith("]")) {
+            target++
+        }
+        if (target >= paras.size) {
+            autoAdvance = false
+            speaking = false
+            paused = false
+            return
+        }
+        selectedParagraph = target
+        scrollSignal++
+        autoAdvance = true
+        speechText = cleanSpeechText(paras[target])
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = "reader-$target-${utteranceSequence++}"
+        speakParagraph(ttsState, speechText, speechUtteranceId)
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val (title, extractedText) = extractTextFromUri(context, uri)
+            if (extractedText.isNotBlank()) {
+                registerImportedBook(
+                    title,
+                    extractedText,
+                    "Archivo Importado",
+                    "custom_${System.currentTimeMillis()}"
+                )
+            }
+        }
+    }
+
+    val recognitionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val spoken = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+            ?.trim()
+            .orEmpty()
+        if (spoken.isNotEmpty()) {
+            query = spoken
+            searchResults = repository.search(spoken)
+        }
+    }
+
+    val audioPermission = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchRecognition(context, recognitionLauncher::launch)
+        }
+    }
+
+    DisposableEffect(context) {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val res = engine?.setLanguage(Locale("es", "ES"))
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine?.language = Locale.getDefault()
+                }
+                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
+                        speaking = true
+                        paused = false
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
+                        speaking = false
+                        paused = false
+                        speechText = ""
+                        speechOffset = 0
+                        speechOffsetBase = 0
+                        if (autoAdvanceState && utteranceId?.startsWith("reader-") == true) {
+                            val nextIndex = currentParagraphState + 1
+                            if (nextIndex < currentBookState.paragraphs().size) {
+                                speakFromIndex(nextIndex)
+                            } else {
+                                autoAdvance = false
+                            }
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != speechUtteranceId || paused) return
+                        speaking = false
+                        paused = false
+                        autoAdvance = false
+                        speechText = ""
+                        speechOffset = 0
+                        speechOffsetBase = 0
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId == speechUtteranceId && !paused) {
+                            speaking = false
+                            speechText = ""
+                            speechOffset = 0
+                            speechOffsetBase = 0
+                        }
+                    }
+
+                    override fun onRangeStart(
+                        utteranceId: String?,
+                        start: Int,
+                        end: Int,
+                        frame: Int
+                    ) {
+                        if (utteranceId == speechUtteranceId) {
+                            speechOffset = (speechOffsetBase + start).coerceIn(0, speechText.length)
+                        }
+                    }
+                })
+                tts = engine
+            }
+        }
+        onDispose {
+            autoAdvance = false
+            engine?.stop()
+            engine?.shutdown()
+            tts = null
+        }
+    }
+
+    LaunchedEffect(speechRate, speechPitch, tts) {
+        tts?.setSpeechRate(speechRate)
+        tts?.setPitch(speechPitch)
+    }
+
+    fun pauseResumeSpeech() {
+        if (speaking) {
+            speaking = false
+            paused = true
+            tts?.stop()
+        } else if (paused) {
+            val resumeOffset = speechOffset.coerceIn(0, speechText.length)
+            val remainingText = speechText.substring(resumeOffset)
+            if (remainingText.isNotBlank()) {
+                speechOffsetBase = resumeOffset
+                speechUtteranceId = if (speechUtteranceId.startsWith("reader-")) {
+                    "reader-$selectedParagraph-${utteranceSequence++}"
+                } else {
+                    "pasted-text-${utteranceSequence++}"
+                }
+                paused = false
+                speaking = true
+                speakParagraph(tts, remainingText, speechUtteranceId)
+            } else if (speechUtteranceId.startsWith("reader-")) {
+                speakFromIndex(selectedParagraph + 1)
+            } else {
+                paused = false
+            }
+        } else if (latestPastedText.isNotBlank()) {
+            autoAdvance = false
+            speechText = cleanSpeechText(latestPastedText)
+            speechOffset = 0
+            speechOffsetBase = 0
+            speechUtteranceId = "pasted-text-${utteranceSequence++}"
+            speakParagraph(tts, speechText, speechUtteranceId)
+        } else {
+            speakFromIndex(selectedParagraph)
+        }
+    }
+
+    fun stopSpeech() {
+        autoAdvance = false
+        tts?.stop()
+        speaking = false
+        paused = false
+        speechText = ""
+        speechOffset = 0
+        speechOffsetBase = 0
+        speechUtteranceId = ""
+    }
+
+    Scaffold(
+        containerColor = bgColor,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "Biblioteca Gnosis Pro",
+                        color = textColor,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cardColor)
+            )
+        },
+        bottomBar = {
+            Column {
+                if (selectedTab == LibraryTab.READER && (speaking || paused)) {
+                    SpeechMiniPlayer(
+                        speaking = speaking,
+                        paused = paused,
+                        cardColor = cardColor,
+                        textColor = textColor,
+                        subtleText = subtleText,
+                        onPauseResume = ::pauseResumeSpeech,
+                        onStop = ::stopSpeech
+                    )
+                }
+                NavigationBar(containerColor = cardColor) {
+                    LibraryTab.entries.forEach { tab ->
+                        val icon = when (tab) {
+                            LibraryTab.READER -> Icons.Default.MenuBook
+                            LibraryTab.SEARCH -> Icons.Default.Search
+                            LibraryTab.LINKS -> Icons.Default.Language
+                            LibraryTab.NOTES -> Icons.Default.EditNote
+                        }
+                        NavigationBarItem(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            icon = { Icon(icon, contentDescription = tab.title) },
+                            label = { Text(tab.title) }
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .background(bgColor)
+        ) {
+            when (selectedTab) {
+                LibraryTab.READER -> ReaderScreen(
+                    book = selectedBook,
+                    selectedParagraph = selectedParagraph,
+                    scrollSignal = scrollSignal,
+                    pastedText = pastedText,
+                    onPastedTextChange = {
+                        pastedText = it
+                        latestPastedText = it
+                    },
+                    onSavePastedAsBook = { title ->
+                        if (latestPastedText.isNotBlank()) {
+                            val cleanTitle = title.trim().ifEmpty { "Texto Guardado" }
+                            val newBook = Book(
+                                id = "pasted_${System.currentTimeMillis()}",
+                                title = cleanTitle,
+                                author = "Texto Pegado",
+                                category = "Biblioteca Personal",
+                                content = latestPastedText.trim(),
+                                isCustom = true
+                            )
+                            val updated = listOf(newBook) + allBooks
+                            allBooks = updated
+                            StorageHelper.saveCustomBooks(context, updated)
+                            selectedBook = newBook
+                            selectedParagraph = 0
+                            scrollSignal++
+                            pastedText = ""
+                            latestPastedText = ""
+                        }
+                    },
+                    onImportFile = {
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
+                    },
+                    onDeleteCustomBook = { bookToDelete ->
+                        val updated = allBooks.filterNot { it.id == bookToDelete.id }
+                        allBooks = updated
+                        StorageHelper.saveCustomBooks(context, updated)
+                        if (selectedBook.id == bookToDelete.id) {
+                            selectedBook = updated.first()
+                            selectedParagraph = 0
+                            scrollSignal++
+                        }
+                    },fontSize = readerFontSize,
+                    speechRate = speechRate,
+                    speechPitch = speechPitch,
+                    speaking = speaking,
+                    paused = paused,
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    subtleText = subtleText,
+                    onFontChange = { readerFontSize = it },
+                    onRateChange = { speechRate = it },
+                    onPitchChange = { speechPitch = it },
+                    onChooseBook = {
+                        stopSpeech()
+                        selectedBook = it
+                        selectedParagraph = 0
+                        scrollSignal++
+                        pastedText = ""
+                        latestPastedText = ""
+                    },
+                    onJumpToParagraph = { targetIndex ->
+                        selectedParagraph = targetIndex
+                        scrollSignal++
+                    },
+                    availableBooks = allBooks,
+                    onSpeak = { index ->
+                        if (latestPastedText.isNotBlank()) {
+                            autoAdvance = false
+                            speechText = cleanSpeechText(latestPastedText)
+                            speechOffset = 0
+                            speechOffsetBase = 0
+                            speechUtteranceId = "pasted-text-${utteranceSequence++}"
+                            speakParagraph(tts, speechText, speechUtteranceId)
+                        } else {
+                            speakFromIndex(index)
+                        }
+                    },
+                    onPauseResume = {
+                        pauseResumeSpeech()
+                    },
+                    onStop = ::stopSpeech
+                )
+                LibraryTab.SEARCH -> SearchScreen(
+                    query = query,
+                    results = searchResults,
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    subtle = subtleText,
+                    onQueryChange = { query = it },
+                    onSearch = { searchResults = repository.search(query) },
+                    onSearchWeb = { term ->
+                        val encoded = Uri.encode(term.trim())
+                        webUrl = if (encoded.isNotEmpty()) {
+                            "https://google.com"
+                        } else {
+                            "https://google.com"
+                        }
+                        selectedTab = LibraryTab.LINKS
+                    },
+                    onVoice = {
+                        if (ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            launchRecognition(context, recognitionLauncher::launch)
+                        } else {
+                            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onListen = { passage ->
+                        selectedBook = passage.book
+                        selectedParagraph = passage.index
+                        scrollSignal++
+                        pastedText = ""
+                        latestPastedText = ""
+                        selectedTab = LibraryTab.READER
+                        speakFromIndex(passage.index)
+                    },
+                    onOpenPassage = { passage ->
+                        selectedBook = passage.book
+                        selectedParagraph = passage.index
+                        scrollSignal++
+                        pastedText = ""
+                        latestPastedText = ""
+                        selectedTab = LibraryTab.READER
+                    }
+                )
+
+                LibraryTab.LINKS -> LinksScreen(
+                    url = webUrl,
+                    downloadScope = downloadScope,
+                    onUrlChange = { webUrl = it },
+                    bookmarks = bookmarks,
+                    onSaveBookmark = { title, link ->
+                        val cleanUrl = link.trim()
+                        if (cleanUrl.isNotEmpty()) {
+                            val cleanTitle = title.trim().ifEmpty {
+                                cleanUrl.removePrefix("https://").removePrefix("http://").take(28)
+                            }
+                            val updated = listOf(SavedBookmark(cleanTitle, cleanUrl)) +
+                                bookmarks.filterNot { it.url == cleanUrl }
+                            bookmarks = updated
+                            StorageHelper.saveBookmarks(context, updated)
+                        }
+                    },
+                    onDeleteBookmark = { bm ->
+                        val updated = bookmarks.filterNot { it.url == bm.url }
+                        bookmarks = updated
+                        StorageHelper.saveBookmarks(context, updated)
+                    },
+                    onBookDownloaded = { title, extractedText ->
+                        registerImportedBook(
+                            title,
+                            extractedText,
+                            "Archivo Descargado",
+                            "downloaded_${System.currentTimeMillis()}"
+                        )
+                        Toast.makeText(context, "Libro listo para leer", Toast.LENGTH_SHORT).show()
+                    },
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    subtleText = subtleText,
+                    accentColor = accentColor
+                )
+
+                LibraryTab.NOTES -> NotesScreen(
+                    notes = notes,
+                    currentBookTitle = selectedBook.title,
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    subtleText = subtleText,
+                    onImportFile = {
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
+                    },
+                    onAddNote = { content ->
+                        if (content.isNotBlank()) {
+                            val updated = listOf(
+                                NoteItem(
+                                    bookTitle = selectedBook.title,
+                                    content = content.trim()
+                                )
+                            ) + notes
+                            notes = updated
+                            StorageHelper.saveNotes(context, updated)
+                        }
+                    },
+                    onDeleteNote = { id ->
+                        val updated = notes.filterNot { it.id == id }
+                        notes = updated
+                        StorageHelper.saveNotes(context, updated)
+                    }
+                )
+            }
+        }
+    }
+}
+@Composable
+fun SpeechMiniPlayer(
+    speaking: Boolean,
+    paused: Boolean,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onPauseResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(cardColor)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = if (paused) "En pausa" else "Leyendo...",
+            color = if (speaking) textColor else subtleText,
+            modifier = Modifier.weight(1f),
+            fontWeight = FontWeight.SemiBold
+        )
+        OutlinedButton(onClick = onPauseResume) {
+            Text(if (speaking) "Pausar" else "Reanudar")
+        }
+        OutlinedButton(onClick = onStop) {
+            Icon(Icons.Default.Stop, contentDescription = "Detener locución")
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("Detener")
+        }
+    }
+
+                            
+                            
+}
+
+data class ChapterEntry(
+    val title: String,
+    val paragraphIndex: Int,
+    val pageLabel: String = ""
+)
+
+fun extractChaptersFromBook(paragraphs: List<String>): List<ChapterEntry> {
+    if (paragraphs.isEmpty()) return emptyList()
+
+    val pageIndexMap = mutableMapOf<Int, Int>()
+    var currentPageNum: Int? = null
+    val paragraphPageMap = IntArray(paragraphs.size) { -1 }
+
+    paragraphs.forEachIndexed { idx, p ->
+        if (p.startsWith("[Página ") && p.endsWith("]")) {
+            val num = p.removePrefix("[Página ").substringBefore(" ").toIntOrNull()
+            if (num != null) {
+                currentPageNum = num
+                pageIndexMap.putIfAbsent(num, idx)
+            }
+        }
+        paragraphPageMap[idx] = currentPageNum ?: -1
+    }
+
+    val results = mutableListOf<ChapterEntry>()
+    val seenTitles = mutableSetOf<String>()
+
+    val tocLineRegex = Regex("""^(.{4,95}?)[\s.\-·_]{2,}(\d{1,4})\s*$""")
+    var inTocSection = false
+
+    paragraphs.forEachIndexed { idx, raw ->
+        if (raw.startsWith("[Página ") && raw.endsWith("]")) return@forEachIndexed
+        val line = raw.trim()
+        val lower = line.lowercase()
+
+        if (lower == "índice" || lower == "indice" || lower == "contenido" ||
+            lower == "sumario" || lower == "tabla de contenido" || lower == "tabla de contenidos"
+        ) {
+            inTocSection = true
+            if (seenTitles.add("indice_inicio")) {
+                val pNum = paragraphPageMap[idx]
+                results.add(
+                    ChapterEntry(
+                        title = "📑 Índice del libro",
+                        paragraphIndex = idx,
+                        pageLabel = if (pNum > 0) "Pág. $pNum" else ""
+                    )
+                )
+            }
+            return@forEachIndexed
+        }
+
+        val tocMatch = tocLineRegex.find(line)
+        if (tocMatch != null) {
+            val chapterTitle = tocMatch.groupValues[1].trim().trimEnd('.', '-', '·', '_')
+            val targetPage = tocMatch.groupValues[2].toIntOrNull()
+            if (chapterTitle.length >= 3 && targetPage != null && pageIndexMap.containsKey(targetPage)) {
+                val key = "${chapterTitle.lowercase()}_$targetPage"
+                if (seenTitles.add(key)) {
+                    results.add(
+                        ChapterEntry(
+                            title = chapterTitle,
+                            paragraphIndex = pageIndexMap[targetPage] ?: idx,
+                            pageLabel = "Pág. $targetPage"
+                        )
+                    )
+                }
+            }
+        } else if (inTocSection && line.length > 140) {
+            inTocSection = false
+        }
+    }
+
+    val headingRegex = Regex(
+        """^(cap[íi]tulo|lecci[óo]n|conferencia|tratado|parte|secci[óo]n|pr[óo]logo|introducci[óo]n|ep[íi]logo|prefacio|mensaje|c[áa]tedra)\b.*""",
+        RegexOption.IGNORE_CASE
+    )
+    val romanOrNumHeadingRegex = Regex("""^([IVXLCDM]{1,7}|[0-9]{1,3})[\.\-\)]\s+[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑa-záéíóúñ0-9\s,;:'"¿?¡!\-]{3,80}$""")
+
+    paragraphs.forEachIndexed { idx, raw ->
+        if (raw.startsWith("[Página ") && raw.endsWith("]")) return@forEachIndexed
+        val line = raw.trim()
+        if (line.length !in 4..95) return@forEachIndexed
+        if (tocLineRegex.matches(line)) return@forEachIndexed
+
+        val isAllCapsTitle = line.length in 5..75 &&
+            line == line.uppercase() &&
+            line.any { it.isLetter() } &&
+            !line.endsWith(".") &&
+            !line.endsWith(",")
+
+        if (headingRegex.matches(line) || romanOrNumHeadingRegex.matches(line) || isAllCapsTitle) {
+            val pNum = paragraphPageMap[idx]
+            val normKey = line.lowercase().take(40)
+            if (seenTitles.add(normKey)) {
+                results.add(
+                    ChapterEntry(
+                        title = line,
+                        paragraphIndex = idx,
+                        pageLabel = if (pNum > 0) "Pág. $pNum" else "Párr. ${idx + 1}"
+                    )
+                )
+            }
+        }
+    }
+
+    return results
+}
+
+                
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReaderScreen(
+    book: Book,
+    selectedParagraph: Int,
+    scrollSignal: Int,
+    pastedText: String,
+    onPastedTextChange: (String) -> Unit,
+    onSavePastedAsBook: (String) -> Unit,
+    onImportFile: () -> Unit,
+    onDeleteCustomBook: (Book) -> Unit,
+    fontSize: Float,
+    speechRate: Float,
+    speechPitch: Float,
+    speaking: Boolean,
+    paused: Boolean,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onFontChange: (Float) -> Unit,
+    onRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit,
+    onChooseBook: (Book) -> Unit,
+    onJumpToParagraph: (Int) -> Unit,
+    availableBooks: List<Book>,
+    onSpeak: (Int) -> Unit,
+    onPauseResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    val paragraphs = remember(book) { book.paragraphs() }
+    val chapters = remember(book) { extractChaptersFromBook(paragraphs) }
+    var showBookMenu by remember { mutableStateOf(false) }
+    var showIndexDialog by remember { mutableStateOf(false) }
+    var bookSearchQuery by remember { mutableStateOf("") }
+    var chapterSearchQuery by remember { mutableStateOf("") }
+    var customBookTitle by remember { mutableStateOf("") }
+    var pageInput by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val filteredBooks = remember(availableBooks, bookSearchQuery) {
+        val q = bookSearchQuery.trim().lowercase()
+        if (q.isEmpty()) emptyList()
+        else availableBooks.filter {
+            it.title.lowercase().contains(q) ||
+                it.author.lowercase().contains(q) ||
+                it.category.lowercase().contains(q)
+        }
+    }
+
+    val filteredChapters = remember(chapters, chapterSearchQuery) {
+        val q = chapterSearchQuery.trim().lowercase()
+        if (q.isEmpty()) chapters
+        else chapters.filter {
+            it.title.lowercase().contains(q) || it.pageLabel.lowercase().contains(q)
+        }
+    }
+
+    val hasPageHeaders = remember(paragraphs) {
+        paragraphs.any { it.startsWith("[Página ") && it.endsWith("]") }
+    }
+
+    LaunchedEffect(book.id, selectedParagraph, scrollSignal) {
+        if (paragraphs.isNotEmpty() && selectedParagraph in paragraphs.indices) {
+            listState.scrollToItem(selectedParagraph + 2)
+        }
+    }
+
+    if (showIndexDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showIndexDialog = false
+                chapterSearchQuery = ""
+            },
+            containerColor = cardColor,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Índice de Capítulos",
+                        color = textColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Text(
+                        text = book.title,
+                        color = subtleText,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = chapterSearchQuery,
+                        onValueChange = { chapterSearchQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Filtrar capítulo o página...") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            if (chapterSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { chapterSearchQuery = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Limpiar")
+                                }
+                            }
+                        }
+                    )
+
+                    if (filteredChapters.isEmpty()) {
+                        Text(
+                            text = if (chapters.isEmpty()) {
+                                "No se detectaron capítulos automáticos en este archivo. Usa 'Ir a página' o el buscador general."
+                            } else {
+                                "Ningún capítulo coincide con '$chapterSearchQuery'."
+                            },
+                            color = subtleText,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(filteredChapters) { chapter ->
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onJumpToParagraph(chapter.paragraphIndex)
+                                            showIndexDialog = false
+                                            chapterSearchQuery = ""
+                                        },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = Color(0xFF0E1116)
+                                    ),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = chapter.title,
+                                            color = textColor,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (chapter.pageLabel.isNotEmpty()) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = chapter.pageLabel,
+                                                color = Color(0xFF38BDF8),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showIndexDialog = false
+                        chapterSearchQuery = ""
+                    }
+                ) {
+                    Text("Cerrar")
+                }
+            }
+        )
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        contentPadding = PaddingValues(bottom = if (speaking || paused) 84.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = cardColor),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    OutlinedTextField(
+                        value = bookSearchQuery,
+                        onValueChange = { bookSearchQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Buscar libro guardado...") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = "Buscar libro")
+                        },
+                        trailingIcon = {
+                            if (bookSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { bookSearchQuery = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Limpiar búsqueda")
+                                }
+                            }
+                        }
+                    )
+
+                    if (bookSearchQuery.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        if (filteredBooks.isEmpty()) {
+                            Text(
+                                text = "No hay libros guardados con ese nombre.",
+                                color = subtleText,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                            )
+                        } else {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                filteredBooks.forEach { matchedBook ->
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                onChooseBook(matchedBook)
+                                                bookSearchQuery = ""
+                                            },
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = Color(0xFF0E1116)
+                                        ),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = matchedBook.title,
+                                                    color = textColor,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 14.sp
+                                                )
+                                                Text(
+                                                    text = "${matchedBook.author} · ${matchedBook.category}",
+                                                    color = subtleText,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            Text(
+                                                text = "Abrir",
+                                                color = Color(0xFF38BDF8),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = book.title,
+                                color = textColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                text = "${book.author} · ${book.category}",
+                                color = subtleText,
+                                fontSize = 13.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box {
+                                OutlinedButton(onClick = { showBookMenu = true }) {
+                                    Text("Libros (${availableBooks.size})")
+                                }
+                                DropdownMenu(
+                                    expanded = showBookMenu,
+                                    onDismissRequest = { showBookMenu = false }
+                                ) {
+                                    availableBooks.forEach { item ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = item.title,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    if (item.isCustom) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                onDeleteCustomBook(item)
+                                                                showBookMenu = false
+                                                            }
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Delete,
+                                                                contentDescription = "Eliminar"
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onClick = {
+                                                onChooseBook(item)
+                                                showBookMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    chapterSearchQuery = ""
+                                    showIndexDialog = true
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FormatListBulleted,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Índice (${chapters.size})")
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = onImportFile,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Importar libro PDF o TXT")
+                    }
+
+                    if (hasPageHeaders) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = pageInput,
+                                onValueChange = { pageInput = it.filter { ch -> ch.isDigit() } },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                label = { Text("Ir a página (ej. 122)") }
+                            )
+                            Button(
+                                onClick = {
+                                    val targetPage = pageInput.toIntOrNull()
+                                    if (targetPage != null) {
+                                        val idx = paragraphs.indexOfFirst {
+                                            it.startsWith("[Página $targetPage ")
+                                        }
+                                        if (idx >= 0) {
+                                            onJumpToParagraph(idx)
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Ir")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onSpeak(selectedParagraph) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.VolumeUp, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Leer")
+                        }
+                        OutlinedButton(
+                            onClick = onPauseResume,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (speaking) "Pausar" else if (paused) "Reanudar" else "Pausar")
+                        }
+                        OutlinedButton(onClick = onStop) {Icon(Icons.Default.Stop, contentDescription = "Detener")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text("Tamaño letra: ${fontSize.toInt()} sp", color = subtleText, fontSize = 13.sp)
+                    Slider(value = fontSize, onValueChange = onFontChange, valueRange = 13f..28f)
+
+                    Text("Velocidad voz: ${"%.1f".format(speechRate)}x", color = subtleText, fontSize = 13.sp)
+                    Slider(value = speechRate, onValueChange = onRateChange, valueRange = 0.6f..1.8f)
+
+                    Text("Tono voz: ${"%.1f".format(speechPitch)}", color = subtleText, fontSize = 13.sp)
+                    Slider(value = speechPitch, onValueChange = onPitchChange, valueRange = 0.7f..1.4f)
+                }
+            }
+        }
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = cardColor),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = pastedText,
+                        onValueChange = onPastedTextChange,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Pegar texto para leer o guardar en biblioteca") },
+                        minLines = 2,
+                        maxLines = 5
+                    )
+                    if (pastedText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = customBookTitle,
+                                onValueChange = { customBookTitle = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                label = { Text("Título del libro") }
+                            )
+                            Button(
+                                onClick = {
+                                    onSavePastedAsBook(customBookTitle)
+                                    customBookTitle = ""
+                                }
+                            ) {
+                                Text("Guardar libro")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        itemsIndexed(paragraphs) { index, paragraph ->
+            val isPageHeader = paragraph.startsWith("[Página ") && paragraph.endsWith("]")
+            val isSelected = index == selectedParagraph && pastedText.isBlank()
+
+            if (isPageHeader) {
+                Text(
+                    text = paragraph,
+                    color = Color(0xFF38BDF8),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+                )
+            } else {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSpeak(index) },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isSelected) Color(0xFF1E3A5F) else cardColor
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = paragraph,
+                        color = textColor,
+                        fontSize = fontSize.sp,
+                        lineHeight = (fontSize * 1.45f).sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+fun SearchScreen(
+    query: String,
+    results: List<PassageMatch>,
+    cardColor: Color,
+    textColor: Color,
+    subtle: Color,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    onSearchWeb: (String) -> Unit,
+    onVoice: () -> Unit,
+    onListen: (PassageMatch) -> Unit,
+    onOpenPassage: (PassageMatch) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = {
+                onQueryChange(it)
+                onSearch()
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Buscar o preguntar en la biblioteca") },
+            singleLine = true,
+            trailingIcon = {
+                IconButton(onClick = onVoice) {
+                    Icon(Icons.Default.Mic, contentDescription = "Buscar por voz")
+                }
+            }
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onSearch, modifier = Modifier.weight(1f)) {
+                Text("Buscar aquí")
+            }
+            OutlinedButton(
+                onClick = { onSearchWeb(query) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Buscar en Web")
+            }
+        }
+
+        if (results.isEmpty() && query.isNotBlank()) {
+            Text(
+                text = "Sin coincidencias internas. Prueba con otras palabras clave o 'Buscar en Web'.",
+                color = subtle,
+                fontSize = 14.sp
+            )
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(results) { match ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = cardColor),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        val header = if (match.pageLabel.isNotEmpty()) {
+                            "${match.book.title} · ${match.pageLabel} · Párrafo ${match.index + 1}"
+                        } else {
+                            "${match.book.title} · Párrafo ${match.index + 1}"
+                        }
+                        Text(
+                            text = header,
+                            color = Color(0xFF38BDF8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (match.contextBefore.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "…${match.contextBefore}",
+                                color = subtle,
+                                fontSize = 13.sp,
+                                maxLines = 2
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = match.text,
+                            color = textColor,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (match.contextAfter.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "${match.contextAfter}…",
+                                color = subtle,
+                                fontSize = 13.sp,
+                                maxLines = 2
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onListen(match) }) {
+                                Text("Escuchar")
+                            }
+                            OutlinedButton(onClick = { onOpenPassage(match) }) {
+                                Text("Abrir")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LinksScreen(
+    url: String,
+    downloadScope: CoroutineScope,
+    onUrlChange: (String) -> Unit,
+    bookmarks: List<SavedBookmark>,
+    onSaveBookmark: (String, String) -> Unit,
+    onDeleteBookmark: (SavedBookmark) -> Unit,
+    onBookDownloaded: (String, String) -> Unit,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    accentColor: Color
+) {
+    var inputUrl by remember(url) { mutableStateOf(url) }
+    var currentLoadedUrl by remember(url) { mutableStateOf(url) }
+    var showBookmarksMenu by remember { mutableStateOf(false) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var bookmarkTitle by remember { mutableStateOf("") }
+    var webView by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = canGoBack) {
+        webView?.takeIf { it.canGoBack() }?.goBack()
+    }
+
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("Guardar página en selector") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = currentLoadedUrl,
+                        color = subtleText,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = bookmarkTitle,
+                        onValueChange = { bookmarkTitle = it },
+                        singleLine = true,
+                        label = { Text("Nombre (ej. Libros Gnosis)") }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveBookmark(bookmarkTitle, currentLoadedUrl)
+                        bookmarkTitle = ""
+                        showSaveDialog = false
+                    }
+                ) {
+                    Text("Guardar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = inputUrl,
+                onValueChange = { inputUrl = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                label = { Text("URL") }
+            )
+            Button(
+                onClick = {
+                    val formatted = if (
+                        inputUrl.startsWith("http://") || inputUrl.startsWith("https://")
+                    ) {
+                        inputUrl.trim()
+                    } else {
+                        "https://${inputUrl.trim()}"
+                    }
+                    currentLoadedUrl = formatted
+                    onUrlChange(formatted)
+                }
+            ) {
+                Text("Ir")
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                OutlinedButton(
+                    onClick = { showBookmarksMenu = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.Bookmarks, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        "Guardadas (${bookmarks.size})",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                DropdownMenu(
+                    expanded = showBookmarksMenu,
+                    onDismissRequest = { showBookmarksMenu = false }
+                ) {
+                    bookmarks.forEach { bm ->
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(bm.title, fontWeight = FontWeight.SemiBold)
+                                        Text(bm.url, fontSize = 11.sp, color = subtleText)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onDeleteBookmark(bm)
+                                            showBookmarksMenu = false
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Eliminar"
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                inputUrl = bm.url
+                                currentLoadedUrl = bm.url
+                                onUrlChange(bm.url)
+                                showBookmarksMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = { webView?.takeIf { it.canGoBack() }?.goBack() },
+                modifier = Modifier.weight(1f),
+                enabled = canGoBack,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.ArrowBack, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Atrás", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+
+            Button(
+                onClick = {
+                    bookmarkTitle = ""
+                    showSaveDialog = true
+                },
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.BookmarkAdd, contentDescription = null)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    "Guardar",
+                    color = accentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxSize(),
+            colors = CardDefaults.cardColors(containerColor = cardColor),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        webView = this
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.defaultTextEncodingName = "ISO-8859-1"
+                        setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
+                            downloadScope.launch {
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        ctx,
+                                        "Descargando libro...",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                try {
+                                    val (title, extractedText) = withContext(Dispatchers.IO) {
+                                        downloadAndExtractBook(
+                                            ctx,
+                                            downloadUrl,
+                                            userAgent,
+                                            contentDisposition,
+                                            mimeType
+                                        )
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        onBookDownloaded(title, extractedText)
+                                    }
+                                } catch (exception: Exception) {
+                                    if (exception is CancellationException) throw exception
+                                    val reason = exception.localizedMessage
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "Error de red desconocido."
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            ctx,
+                                            "No se pudo descargar el libro: $reason",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                canGoBack = view?.canGoBack() == true
+                                if (!loadedUrl.isNullOrBlank()) {
+                                    currentLoadedUrl = loadedUrl
+                                    inputUrl = loadedUrl
+                                }
+                            }
+                        }
+                        loadUrl(url)
+                    }
+                },
+                update = { webView ->
+                    if (webView.url != url) {
+                        webView.loadUrl(url)
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+fun NotesScreen(
+    notes: List<NoteItem>,
+    currentBookTitle: String,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onImportFile: () -> Unit,
+    onAddNote: (String) -> Unit,
+    onDeleteNote: (Long) -> Unit
+) {
+    var draftNote by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        OutlinedButton(
+            onClick = onImportFile,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.UploadFile, contentDescription = null)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Importar libro PDF o TXT a la Biblioteca")
+        }
+
+        Text(
+            text = "Notas de estudio · $currentBookTitle",
+            color = subtleText,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        OutlinedTextField(
+            value = draftNote,
+            onValueChange = { draftNote = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Escribe una reflexión o apunte") },
+            minLines = 2,
+            maxLines = 4
+        )
+
+        Button(
+            onClick = {
+                onAddNote(draftNote)
+                draftNote = ""
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Guardar nota")
+        }
+
+        if (notes.isEmpty()) {
+            Text(
+                text = "Aún no tienes notas guardadas.",
+                color = subtleText,
+                fontSize = 14.sp
+            )
+        }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(notes, key = { it.id }) { note ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = cardColor),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = note.bookTitle,
+                                color = subtleText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(text = note.content, color = textColor, fontSize = 15.sp)
+                        }
+                        IconButton(onClick = { onDeleteNote(note.id) }) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Eliminar nota",
+                                tint = subtleText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun cleanSpeechText(text: String): String = text.trim()
+
+fun speakParagraph(tts: TextToSpeech?, text: String, utteranceId: String) {
+    val clean = cleanSpeechText(text)
+    if (clean.isEmpty() || tts == null) return
+    val params = Bundle().apply {
+        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+    }
+    tts.stop()
+    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+}
+
+fun launchRecognition(context: Context, launcher: (Intent) -> Unit) {
+    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+        )
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+        putExtra(RecognizerIntent.EXTRA_PROMPT, "Habla para buscar en la biblioteca...")
+    }
+    if (intent.resolveActivity(context.packageManager) != null) {
+        launcher(intent)
+    }
+}
