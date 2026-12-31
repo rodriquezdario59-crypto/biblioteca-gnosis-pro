@@ -1120,184 +1120,11 @@ fun SpeechMiniPlayer(
             Text("Detener")
         }
     }
+
+                            
+                            
 }
 
-@Composable
-fun ReaderScreen(
-    book: Book,
-    selectedParagraph: Int,
-    scrollSignal: Int,
-    pastedText: String,
-    onPastedTextChange: (String) -> Unit,
-    onSavePastedAsBook: (String) -> Unit,
-    onImportFile: () -> Unit,
-    onDeleteCustomBook: (Book) -> Unit,
-    fontSize: Float,
-    speechRate: Float,
-    speechPitch: Float,
-    speaking: Boolean,
-    paused: Boolean,
-    cardColor: Color,
-    textColor: Color,
-    subtleText: Color,
-    onFontChange: (Float) -> Unit,
-    onRateChange: (Float) -> Unit,
-    onPitchChange: (Float) -> Unit,
-    onChooseBook: (Book) -> Unit,
-    onJumpToParagraph: (Int) -> Unit,
-    availableBooks: List<Book>,
-    onSpeak: (Int) -> Unit,
-    onPauseResume: () -> Unit,
-    onStop: () -> Unit
-) {
-    val paragraphs = remember(book) { book.paragraphs() }
-    var showBookMenu by remember { mutableStateOf(false) }
-    var customBookTitle by remember { mutableStateOf("") }
-    var pageInput by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    val hasPageHeaders = remember(paragraphs) {
-        paragraphs.any { it.startsWith("[Página ") && it.endsWith("]") }
-    }
-
-    LaunchedEffect(book.id, selectedParagraph, scrollSignal) {
-        if (paragraphs.isNotEmpty() && selectedParagraph in paragraphs.indices) {
-            listState.scrollToItem(selectedParagraph + 2)
-        }
-    }
-
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        contentPadding = PaddingValues(bottom = if (speaking || paused) 84.dp else 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = cardColor),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = book.title,
-                                color = textColor,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 18.sp
-                            )
-                            Text(
-                                text = "${book.author} · ${book.category}",
-                                color = subtleText,
-                                fontSize = 13.sp
-                            )
-                        }
-                        Box {
-                            OutlinedButton(onClick = { showBookMenu = true }) {
-                                Text("Libros (${availableBooks.size})")
-                            }
-                            DropdownMenu(
-                                expanded = showBookMenu,
-                                onDismissRequest = { showBookMenu = false }
-                            ) {
-                                availableBooks.forEach { item ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = item.title,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                if (item.isCustom) {
-                                                    IconButton(
-                                                        onClick = {
-                                                            onDeleteCustomBook(item)
-                                                            showBookMenu = false
-                                                        }
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Delete,
-                                                            contentDescription = "Eliminar"
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            onChooseBook(item)
-                                            showBookMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    OutlinedButton(
-                        onClick = onImportFile,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.UploadFile, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Importar libro PDF o TXT")
-                    }
-
-                    if (hasPageHeaders) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = pageInput,
-                                onValueChange = { pageInput = it.filter { ch -> ch.isDigit() } },
-                                modifier = Modifier.weight(1f),
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                label = { Text("Ir a página (ej. 122)") }
-                            )
-                            Button(
-                                onClick = {
-                                    val targetPage = pageInput.toIntOrNull()
-                                    if (targetPage != null) {
-                                        val idx = paragraphs.indexOfFirst {
-                                            it.startsWith("[Página $targetPage ")
-                                        }
-                                        if (idx >= 0) {
-                                            onJumpToParagraph(idx)
-                                        }
-                                    }
-                                }
-                            ) {
-                                Text("Ir")
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { onSpeak(selectedParagraph) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.VolumeUp, contentDescription = null)
 data class ChapterEntry(
     val title: String,
     val paragraphIndex: Int,
@@ -1406,6 +1233,8 @@ fun extractChaptersFromBook(paragraphs: List<String>): List<ChapterEntry> {
 
     return results
 }
+
+                
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(
