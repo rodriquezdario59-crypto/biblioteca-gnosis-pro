@@ -2155,14 +2155,7 @@ fun NotesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        OutlinedButton(
-            onClick = onImportFile,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Default.UploadFile, contentDescription = null)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Importar libro PDF o TXT a la Biblioteca")
-        }
+       
 
         Text(
             text = "Notas de estudio · $currentBookTitle",
