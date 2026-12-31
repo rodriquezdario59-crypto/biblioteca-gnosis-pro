@@ -2253,3 +2253,149 @@ fun launchRecognition(context: Context, launcher: (Intent) -> Unit) {
         launcher(intent)
     }
 }
+private const val LICENSE_SECRET = "GNOSIS_PRO_2026_KEY"
+
+fun getDeviceRequestCode(context: Context): String {
+    val androidId = android.provider.Settings.Secure.getString(
+        context.contentResolver,
+        android.provider.Settings.Secure.ANDROID_ID
+    ) ?: "UNKNOWN_DEVICE"
+    val hash = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(androidId.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+        .uppercase()
+    return "GNO-${hash.substring(0, 4)}-${hash.substring(4, 8)}"
+}
+
+fun generateExpectedKey(requestCode: String): String {
+    val cleanCode = requestCode.trim().uppercase()
+    val hash = java.security.MessageDigest.getInstance("SHA-256")
+        .digest("$cleanCode:$LICENSE_SECRET".toByteArray())
+        .joinToString("") { "%02x".format(it) }
+        .uppercase()
+    return "${hash.substring(0, 4)}-${hash.substring(4, 8)}-${hash.substring(8, 12)}"
+}
+
+fun isAppActivated(context: Context): Boolean {
+    val prefs = context.getSharedPreferences("gnosis_license_prefs", Context.MODE_PRIVATE)
+    val savedKey = prefs.getString("activation_key", "") ?: ""
+    val expectedKey = generateExpectedKey(getDeviceRequestCode(context))
+    return savedKey.isNotEmpty() && savedKey == expectedKey
+}
+
+fun saveActivationKey(context: Context, inputKey: String): Boolean {
+    val cleanInput = inputKey.trim().uppercase()
+    val expectedKey = generateExpectedKey(getDeviceRequestCode(context))
+    return if (cleanInput == expectedKey) {
+        val prefs = context.getSharedPreferences("gnosis_license_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("activation_key", cleanInput).apply()
+        true
+    } else {
+        false
+    }
+}
+
+@Composable
+fun ActivationScreen(onActivated: () -> Unit) {
+    val context = LocalContext.current
+    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+    val requestCode = remember { getDeviceRequestCode(context) }
+    var inputKey by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var copiedMessage by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Biblioteca Gnosis Pro",
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "Activación de Licencia",
+            fontSize = 15.sp,
+            color = Color(0xFFA0A8B8)
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "Envía este código para recibir tu llave:",
+            fontSize = 13.sp,
+            color = Color(0xFFA0A8B8)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF171C24)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = requestCode,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                TextButton(onClick = {
+                    clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(requestCode))
+                    copiedMessage = true
+                }) {
+                    Text(if (copiedMessage) "Copiado" else "Copiar")
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        OutlinedTextField(
+            value = inputKey,
+            onValueChange = {
+                inputKey = it
+                errorMessage = null
+            },
+            label = { Text("Ingresa tu llave de activación") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (errorMessage != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = errorMessage!!,
+                color = Color(0xFFFF6B6B),
+                fontSize = 13.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Button(
+            onClick = {
+                if (saveActivationKey(context, inputKey)) {
+                    onActivated()
+                } else {
+                    errorMessage = "Llave incorrecta para este dispositivo."
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
+            Text("Activar Aplicación", fontSize = 16.sp)
+        }
+    }
+}
