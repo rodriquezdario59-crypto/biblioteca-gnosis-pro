@@ -2246,7 +2246,7 @@ fun NotesScreen(
             }
         }
     }
-}
+
 
 fun cleanSpeechText(text: String): String = text.trim()
 
