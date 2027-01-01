@@ -20,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,10 +29,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -63,6 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class LibraryTab(val title: String) {
+    LIBRARY("Biblioteca"),
     READER("Lector"),
     SEARCH("Buscar"),
     LINKS("Enlaces"),
@@ -131,6 +135,25 @@ object StorageHelper {
     private const val KEY_BOOKS = "custom_books_json"
     private const val KEY_BOOKMARKS = "saved_bookmarks_json"
     private const val KEY_NOTES = "saved_notes_json"
+    private const val KEY_RECENT_BOOKS = "recent_books_json"
+
+    fun loadRecentBookIds(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_RECENT_BOOKS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.getString(it) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveRecentBookIds(context: Context, ids: List<String>) {
+        val arr = JSONArray()
+        ids.forEach(arr::put)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_RECENT_BOOKS, arr.toString()).apply()
+    }
 
     fun loadCustomBooks(context: Context): List<Book> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -580,6 +603,27 @@ fun defaultBooks(): List<Book> = listOf(
     )
 )
 
+private fun loadDownloadedBooks(context: Context): List<Book> {
+    return context.filesDir.walkTopDown()
+        .filter { it.isFile && it.extension.lowercase() in setOf("pdf", "txt") }
+        .sortedByDescending { it.lastModified() }
+        .mapNotNull { file ->
+            val (title, content) = extractTextFromUri(context, Uri.fromFile(file))
+            if (content.isBlank() || content.startsWith("Error al leer el PDF")) {
+                null
+            } else {
+                Book(
+                    id = "downloaded_file_${file.name}",
+                    title = title.ifBlank { file.nameWithoutExtension },
+                    author = "Archivo Descargado",
+                    category = "PDF / Texto",
+                    content = content,
+                    isCustom = true
+                )
+            }
+        }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GnosisLibraryApp() {
@@ -588,10 +632,16 @@ fun GnosisLibraryApp() {
     var allBooks by remember {
         mutableStateOf(StorageHelper.loadCustomBooks(context) + defaultBooks())
     }
+    val latestBooks by rememberUpdatedState(allBooks)
+    LaunchedEffect(context) {
+        val downloadedBooks = withContext(Dispatchers.IO) { loadDownloadedBooks(context) }
+        allBooks = (latestBooks + downloadedBooks).distinctBy { it.title to it.content }
+    }
     val repository = remember(allBooks) { GnosisRepository(allBooks) }
 
-    var selectedTab by remember { mutableStateOf(LibraryTab.READER) }
+    var selectedTab by remember { mutableStateOf(LibraryTab.LIBRARY) }
     var selectedBook by remember { mutableStateOf(allBooks.first()) }
+    var recentBookIds by remember { mutableStateOf(StorageHelper.loadRecentBookIds(context)) }
     var selectedParagraph by remember { mutableIntStateOf(0) }
     var scrollSignal by remember { mutableIntStateOf(0) }
     var pastedText by remember { mutableStateOf("") }
@@ -628,6 +678,11 @@ fun GnosisLibraryApp() {
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
     val ttsState by rememberUpdatedState(tts)
 
+    fun markBookAsRecent(book: Book) {
+        recentBookIds = (listOf(book.id) + recentBookIds.filterNot { it == book.id }).take(30)
+        StorageHelper.saveRecentBookIds(context, recentBookIds)
+    }
+
     fun registerImportedBook(title: String, extractedText: String, author: String, id: String) {
         autoAdvance = false
         tts?.stop()
@@ -649,6 +704,7 @@ fun GnosisLibraryApp() {
         allBooks = updated
         StorageHelper.saveCustomBooks(context, updated)
         selectedBook = newBook
+        markBookAsRecent(newBook)
         selectedParagraph = 0
         scrollSignal++
         pastedText = ""
@@ -872,6 +928,7 @@ fun GnosisLibraryApp() {
                 NavigationBar(containerColor = cardColor) {
                     LibraryTab.entries.forEach { tab ->
                         val icon = when (tab) {
+                            LibraryTab.LIBRARY -> Icons.Default.MenuBook
                             LibraryTab.READER -> Icons.Default.MenuBook
                             LibraryTab.SEARCH -> Icons.Default.Search
                             LibraryTab.LINKS -> Icons.Default.Language
@@ -895,6 +952,24 @@ fun GnosisLibraryApp() {
                 .background(bgColor)
         ) {
             when (selectedTab) {
+                LibraryTab.LIBRARY -> LibraryScreen(
+                    books = allBooks,
+                    recentBookIds = recentBookIds,
+                    onImportFile = {
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
+                    },
+                    onOpenBook = { book ->
+                        stopSpeech()
+                        selectedBook = book
+                        selectedParagraph = 0
+                        scrollSignal++
+                        pastedText = ""
+                        latestPastedText = ""
+                        markBookAsRecent(book)
+                        selectedTab = LibraryTab.READER
+                    },
+                    onOpenLinks = { selectedTab = LibraryTab.LINKS }
+                )
                 LibraryTab.READER -> ReaderScreen(
                     book = selectedBook,
                     selectedParagraph = selectedParagraph,
@@ -919,6 +994,7 @@ fun GnosisLibraryApp() {
                             allBooks = updated
                             StorageHelper.saveCustomBooks(context, updated)
                             selectedBook = newBook
+                            markBookAsRecent(newBook)
                             selectedParagraph = 0
                             scrollSignal++
                             pastedText = ""
@@ -951,6 +1027,7 @@ fun GnosisLibraryApp() {
                     onChooseBook = {
                         stopSpeech()
                         selectedBook = it
+                        markBookAsRecent(it)
                         selectedParagraph = 0
                         scrollSignal++
                         pastedText = ""
@@ -1008,6 +1085,7 @@ fun GnosisLibraryApp() {
                     },
                     onListen = { passage ->
                         selectedBook = passage.book
+                        markBookAsRecent(passage.book)
                         selectedParagraph = passage.index
                         scrollSignal++
                         pastedText = ""
@@ -1017,6 +1095,7 @@ fun GnosisLibraryApp() {
                     },
                     onOpenPassage = { passage ->
                         selectedBook = passage.book
+                        markBookAsRecent(passage.book)
                         selectedParagraph = passage.index
                         scrollSignal++
                         pastedText = ""
@@ -1093,6 +1172,193 @@ fun GnosisLibraryApp() {
         }
     }
 }
+
+@Composable
+private fun LibraryScreen(
+    books: List<Book>,
+    recentBookIds: List<String>,
+    onImportFile: () -> Unit,
+    onOpenBook: (Book) -> Unit,
+    onOpenLinks: () -> Unit
+) {
+    var selectedFilter by remember { mutableStateOf("Mis Libros") }
+    val visibleBooks = when (selectedFilter) {
+        "Recientes" -> recentBookIds.mapNotNull { id -> books.firstOrNull { it.id == id } }
+        else -> books
+    }
+    val rows = visibleBooks.chunked(2)
+    val wood = Brush.verticalGradient(
+        listOf(Color(0xFFA47148), Color(0xFF7F4F24), Color(0xFF582F0E))
+    )
+    val cream = Color(0xFFF4EBDD)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF21180F))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Estantería",
+                modifier = Modifier.weight(1f),
+                color = Color(0xFFF4EBDD),
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold
+            )
+            FilledTonalButton(onClick = onImportFile) {
+                Icon(Icons.Default.FileUpload, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Importar")
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            listOf("Mis Libros", "Recientes", "Enlaces Web").forEach { filter ->
+                val selected = selectedFilter == filter
+                Text(
+                    text = filter,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            if (filter == "Enlaces Web") {
+                                onOpenLinks()
+                            } else {
+                                selectedFilter = filter
+                            }
+                        }
+                        .background(
+                            if (selected) Color(0xFF7F4F24) else Color.Transparent,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(vertical = 10.dp),
+                    color = if (selected) Color.White else Color(0xFFD6C7B4),
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (rows.isEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(125.dp)
+                                .background(cream, RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
+                                .padding(18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (selectedFilter == "Recientes") {
+                                    "Aún no has abierto ningún libro."
+                                } else {
+                                    "Tu estantería está vacía. Importa un libro PDF o TXT para empezar."
+                                },
+                                color = Color(0xFF4A3828),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                fontSize = 15.sp
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(18.dp)
+                                .shadow(8.dp)
+                                .background(wood)
+                        )
+                    }
+                }
+            }
+            items(rows) { rowBooks ->
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        rowBooks.forEach { book ->
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .aspectRatio(0.75f)
+                                    .shadow(9.dp, RoundedCornerShape(6.dp))
+                                    .background(cream, RoundedCornerShape(6.dp))
+                                    .border(1.dp, Color(0xFFE0D2BE), RoundedCornerShape(6.dp))
+                                    .clickable { onOpenBook(book) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = book.author.ifBlank { book.category },
+                                    color = Color(0xFF8A6848),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = book.paragraphs()
+                                        .filterNot { it.startsWith("[Página ") }
+                                        .firstOrNull()
+                                        ?.take(220)
+                                        .orEmpty()
+                                        .ifBlank { "Sin vista previa disponible." },
+                                    modifier = Modifier.weight(1f),
+                                    color = Color(0xFF5A4A3A),
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    maxLines = 8,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                HorizontalDivider(color = Color(0xFFD8C8B2))
+                                Spacer(Modifier.height(7.dp))
+                                Text(
+                                    text = book.title,
+                                    color = Color(0xFF342619),
+                                    fontSize = 14.sp,
+                                    lineHeight = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (rowBooks.size == 1) {
+                            Spacer(Modifier.weight(1f).aspectRatio(0.75f))
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(18.dp)
+                            .shadow(8.dp)
+                            .background(wood)
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun SpeechMiniPlayer(
     speaking: Boolean,
