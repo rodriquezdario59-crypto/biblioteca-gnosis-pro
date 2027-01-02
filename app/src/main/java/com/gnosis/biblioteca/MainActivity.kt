@@ -2734,7 +2734,6 @@ fun ReaderScreen(
                 Column(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
-                    beyondViewportPageCount = 0,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
