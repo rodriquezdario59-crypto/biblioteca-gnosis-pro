@@ -2956,7 +2956,7 @@ fun ReaderScreen(
                 }
             }
         }
-    }
+    
 
     if (showIndexDialog) {
         AlertDialog(
