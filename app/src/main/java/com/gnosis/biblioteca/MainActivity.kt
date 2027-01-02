@@ -286,7 +286,10 @@ object StorageHelper {
                     title = obj.getString("title"),
                     author = obj.optString("author", "Importado"),
                     category = obj.optString("category", "Biblioteca Personal"),
-                    content = obj.getString("content"),
+                    content = File(context.filesDir, "book_texts/${obj.getString("id")}.txt")
+                        .takeIf { it.exists() }
+                        ?.readText(Charsets.UTF_8)
+                        ?: obj.optString("content", ""),
                     isCustom = true,
                     sourceUri = obj.optString("sourceUri").takeIf { it.isNotBlank() },
                     isPdf = obj.optBoolean("isPdf", false)
@@ -299,13 +302,16 @@ object StorageHelper {
 
     fun saveCustomBooks(context: Context, books: List<Book>) {
         val arr = JSONArray()
+        val textDirectory = File(context.filesDir, "book_texts").apply { mkdirs() }
         books.filter { it.isCustom }.forEach { book ->
+            File(textDirectory, "${book.id}.txt")
+                .writeText(book.content, Charsets.UTF_8)
             arr.put(JSONObject().apply {
                 put("id", book.id)
                 put("title", book.title)
                 put("author", book.author)
                 put("category", book.category)
-                put("content", book.content)
+                put("content", "")
                 put("sourceUri", book.sourceUri)
                 put("isPdf", book.isPdf)
             })
@@ -2728,9 +2734,6 @@ fun ReaderScreen(
                                     pageError = exception.localizedMessage
                                         ?: "No se pudo renderizar la página."
                                 }
-                            }
-                            DisposableEffect(bitmap) {
-                                onDispose { bitmap?.recycle() }
                             }
                             if (bitmap != null) {
                                 Image(
