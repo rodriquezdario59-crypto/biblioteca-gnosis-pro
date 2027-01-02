@@ -70,7 +70,6 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -121,61 +120,44 @@ private data class ImportedBookPayload(
     val isPdf: Boolean
 )
 
-private class PdfReaderDocument(context: Context, uri: Uri) : Closeable {
-    private val descriptor = if (uri.scheme == "file") {
-        val file = File(uri.path.orEmpty())
-        if (!file.exists() || file.length() <= 0L) {
-            throw IOException("El archivo PDF no existe o está vacío.")
-        }
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-    } else {
-        context.contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("No se pudo abrir el archivo PDF.")
+private suspend fun renderPdfPageBitmap(
+    file: File,
+    pageIndex: Int,
+    maxWidth: Int = 1080
+): Bitmap? = withContext(Dispatchers.IO) {
+    if (!file.exists() || file.length() <= 0L) {
+        throw IOException("El archivo PDF no existe o está vacío.")
     }
 
-    private val renderer = try {
-        if (descriptor.statSize == 0L) {
-            throw IOException("El archivo PDF está vacío.")
-        }
-        PdfRenderer(descriptor)
-    } catch (exception: Throwable) {
-        descriptor.close()
-        throw exception
-    }
-    private val pdfLock = Any()
-
-    val pageCount: Int
-        get() = synchronized(pdfLock) { renderer.pageCount }
-
-    fun renderPage(index: Int, targetWidth: Int): Bitmap {
-        return synchronized(pdfLock) {
-            val page = renderer.openPage(index)
-            try {
-                val width = targetWidth.coerceIn(1, 1080)
-                val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
-                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                try {
-                    android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    bitmap
-                } catch (exception: Throwable) {
-                    bitmap.recycle()
-                    throw exception
+    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        PdfRenderer(pfd).use { renderer ->
+            if (pageIndex !in 0 until renderer.pageCount) {
+                null
+            } else {
+                renderer.openPage(pageIndex).use { page ->
+                    val width = page.width.coerceAtMost(maxWidth).coerceAtLeast(1)
+                    val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    try {
+                        android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
+                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bitmap
+                    } catch (exception: Throwable) {
+                        bitmap.recycle()
+                        throw exception
+                    }
                 }
-            } finally {
-                page.close()
             }
         }
     }
+}
 
-    override fun close() {
-        synchronized(pdfLock) {
-            try {
-                renderer.close()
-            } finally {
-                descriptor.close()
-            }
-        }
+private fun getPdfPageCount(file: File): Int {
+    if (!file.exists() || file.length() <= 0L) {
+        throw IOException("El archivo PDF no existe o está vacío.")
+    }
+    return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        PdfRenderer(pfd).use { renderer -> renderer.pageCount }
     }
 }
 
@@ -1194,8 +1176,7 @@ fun GnosisLibraryApp() {
                         latestPastedText = ""
                         markBookAsRecent(book)
                         selectedTab = LibraryTab.READER
-                    },
-                    onOpenLinks = { selectedTab = LibraryTab.LINKS }
+                    }
                 )
                 LibraryTab.READER -> ReaderScreen(
                     book = selectedBook,
@@ -1297,15 +1278,6 @@ fun GnosisLibraryApp() {
                     subtle = subtleText,
                     onQueryChange = { query = it },
                     onSearch = { searchResults = repository.search(query) },
-                    onSearchWeb = { term ->
-                        val encoded = Uri.encode(term.trim())
-                        webUrl = if (encoded.isNotEmpty()) {
-                            "https://google.com"
-                        } else {
-                            "https://google.com"
-                        }
-                        selectedTab = LibraryTab.LINKS
-                    },
                     onVoice = {
                         if (ContextCompat.checkSelfPermission(
                                 context,
@@ -1439,8 +1411,7 @@ private fun LibraryScreen(
     books: List<Book>,
     recentBookIds: List<String>,
     onImportFile: () -> Unit,
-    onOpenBook: (Book) -> Unit,
-    onOpenLinks: () -> Unit
+    onOpenBook: (Book) -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf("Mis Libros") }
     val visibleBooks = when (selectedFilter) {
@@ -1483,19 +1454,13 @@ private fun LibraryScreen(
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            listOf("Mis Libros", "Recientes", "Enlaces Web").forEach { filter ->
+            listOf("Mis Libros", "Recientes").forEach { filter ->
                 val selected = selectedFilter == filter
                 Text(
                     text = filter,
                     modifier = Modifier
                         .weight(1f)
-                        .clickable {
-                            if (filter == "Enlaces Web") {
-                                onOpenLinks()
-                            } else {
-                                selectedFilter = filter
-                            }
-                        }
+                        .clickable { selectedFilter = filter }
                         .background(
                             if (selected) Color(0xFF7F4F24) else Color.Transparent,
                             RoundedCornerShape(8.dp)
@@ -2398,21 +2363,19 @@ fun ReaderScreen(
     var searchRequested by remember { mutableStateOf(false) }
     var searchQuery by remember(book.id) { mutableStateOf("") }
     val pdfFile = remember(book.id, book.sourceUri, book.isPdf) {
-        if (book.isPdf) book.sourceUri?.takeIf(String::isNotBlank)?.let(Uri::parse) else null
-    }
-    var pdfDocument by remember(pdfFile) { mutableStateOf<PdfReaderDocument?>(null) }
-    var pdfError by remember(pdfFile) { mutableStateOf<String?>(null) }
-    var pdfPageCount by remember(pdfFile) { mutableIntStateOf(1) }
-
-    DisposableEffect(pdfDocument) {
-        onDispose {
-            try {
-                pdfDocument?.close()
-            } catch (exception: Throwable) {
-                Log.e("ReaderScreen", "No se pudo cerrar el documento PDF.", exception)
-            }
+        if (book.isPdf) {
+            book.sourceUri
+                ?.takeIf(String::isNotBlank)
+                ?.let(Uri::parse)
+                ?.takeIf { it.scheme == "file" }
+                ?.path
+                ?.let(::File)
+        } else {
+            null
         }
     }
+    var pdfError by remember(pdfFile) { mutableStateOf<String?>(null) }
+    var pdfPageCount by remember(pdfFile) { mutableIntStateOf(1) }
 
     BackHandler(enabled = !showIndexDialog && !showToolsDialog) {
         onReturnToLibrary()
@@ -2592,7 +2555,6 @@ fun ReaderScreen(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            val pageWidthPx = with(density) { maxWidth.roundToPx() }
             val pageHeightPx = with(density) {
                 (maxHeight - (if (showReaderControls) 100.dp else 0.dp) - 36.dp)
                     .coerceAtLeast(1.dp)
@@ -2612,20 +2574,12 @@ fun ReaderScreen(
             ) {
                 onLoadingChange(true)
                 try {
-                    if (book.isPdf && pdfDocument == null) {
-                        val uri = pdfFile
+                    if (book.isPdf) {
+                        val file = pdfFile
                             ?: throw IOException("No está disponible el archivo PDF original.")
-                        val (document, totalPages) = withContext(Dispatchers.IO) {
-                            val openedDocument = PdfReaderDocument(context.applicationContext, uri)
-                            try {
-                                openedDocument to openedDocument.pageCount.coerceAtLeast(1)
-                            } catch (exception: Throwable) {
-                                openedDocument.close()
-                                throw exception
-                            }
+                        pdfPageCount = withContext(Dispatchers.IO) {
+                            getPdfPageCount(file).coerceAtLeast(1)
                         }
-                        pdfDocument = document
-                        pdfPageCount = totalPages
                     }
                     val (preparedParagraphs, preparedChapters, preparedPages) =
                         withContext(Dispatchers.Default) {
@@ -2751,20 +2705,24 @@ fun ReaderScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     if (book.isPdf) {
-                        val document = pdfDocument
-                        if (document != null) {
-                            var bitmap by remember(document, pageIndex, pageWidthPx) {
-                                mutableStateOf<Bitmap?>(null)
-                            }
-                            var pageError by remember(document, pageIndex) {
+                        val file = pdfFile
+                        if (file != null) {
+                            var pageError by remember(file, pageIndex) {
                                 mutableStateOf<String?>(null)
                             }
-                            LaunchedEffect(document, pageIndex, pageWidthPx) {
+                            val bitmap by produceState<Bitmap?>(
+                                initialValue = null,
+                                key1 = file,
+                                key2 = pageIndex
+                            ) {
+                                pageError = null
                                 try {
-                                    bitmap = withContext(Dispatchers.IO) {
-                                        document.renderPage(pageIndex, pageWidthPx)
+                                    value = renderPdfPageBitmap(file, pageIndex)
+                                    pageError = if (value == null) {
+                                        "No se pudo renderizar la página."
+                                    } else {
+                                        null
                                     }
-                                    pageError = null
                                 } catch (exception: Throwable) {
                                     if (exception is CancellationException) throw exception
                                     pageError = exception.localizedMessage
@@ -2782,13 +2740,15 @@ fun ReaderScreen(
                                         .fillMaxSize()
                                         .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
-                            } else {
+                            } else if (pageError != null) {
                                 Text(
-                                    pageError ?: "Cargando página ${pageIndex + 1}…",
+                                    pageError.orEmpty(),
                                     color = textColor,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(24.dp)
                                 )
+                            } else {
+                                CircularProgressIndicator()
                             }
                         } else {
                             Text(
@@ -3135,7 +3095,6 @@ fun SearchScreen(
     subtle: Color,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
-    onSearchWeb: (String) -> Unit,
     onVoice: () -> Unit,
     onListen: (PassageMatch) -> Unit,
     onOpenPassage: (PassageMatch) -> Unit
@@ -3162,21 +3121,13 @@ fun SearchScreen(
             }
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onSearch, modifier = Modifier.weight(1f)) {
-                Text("Buscar aquí")
-            }
-            OutlinedButton(
-                onClick = { onSearchWeb(query) },
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Buscar en Web")
-            }
+        Button(onClick = onSearch, modifier = Modifier.fillMaxWidth()) {
+            Text("Buscar aquí")
         }
 
         if (results.isEmpty() && query.isNotBlank()) {
             Text(
-                text = "Sin coincidencias internas. Prueba con otras palabras clave o 'Buscar en Web'.",
+                text = "Sin coincidencias internas. Prueba con otras palabras clave.",
                 color = subtle,
                 fontSize = 14.sp
             )
