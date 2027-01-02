@@ -4,11 +4,18 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebView
@@ -22,12 +29,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
@@ -35,12 +48,16 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +69,7 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -79,12 +97,111 @@ data class Book(
     val author: String,
     val category: String,
     val content: String,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val sourceUri: String? = null,
+    val isPdf: Boolean = false
 ) {
     fun paragraphs(): List<String> =
         content.split("\n\n", "\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+}
+
+private data class ReaderPage(
+    val text: String,
+    val startOffset: Int,
+    val endOffset: Int
+)
+
+private class PdfReaderDocument(context: Context, uri: Uri) : Closeable {
+    private val descriptor = if (uri.scheme == "file") {
+        ParcelFileDescriptor.open(File(uri.path.orEmpty()), ParcelFileDescriptor.MODE_READ_ONLY)
+    } else {
+        context.contentResolver.openFileDescriptor(uri, "r")
+            ?: throw IOException("No se pudo abrir el archivo PDF.")
+    }
+
+    private val renderer = try {
+        PdfRenderer(descriptor)
+    } catch (exception: Exception) {
+        descriptor.close()
+        throw exception
+    }
+
+    val pageCount: Int
+        get() = renderer.pageCount
+
+    @Synchronized
+    fun renderPage(index: Int, targetWidth: Int): Bitmap {
+        val page = renderer.openPage(index)
+        return page.use {
+            val width = targetWidth.coerceAtLeast(1)
+            val height = (width.toFloat() * it.height / it.width).toInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            try {
+                android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
+                it.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            } catch (exception: Exception) {
+                bitmap.recycle()
+                throw exception
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        try {
+            renderer.close()
+        } finally {
+            descriptor.close()
+        }
+    }
+}
+
+private fun paginateText(
+    content: String,
+    fontSizeSp: Float,
+    widthPx: Int,
+    heightPx: Int,
+    scaledDensity: Float
+): List<ReaderPage> {
+    if (content.isEmpty()) return listOf(ReaderPage("", 0, 0))
+
+    val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = fontSizeSp * scaledDensity
+    }
+    val layout = StaticLayout.Builder.obtain(
+        content,
+        0,
+        content.length,
+        paint,
+        widthPx.coerceAtLeast(1)
+    )
+        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+        .setIncludePad(false)
+        .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+        .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+        .setLineSpacing(paint.textSize * 0.45f, 1f)
+        .build()
+
+    val pages = mutableListOf<ReaderPage>()
+    var firstLine = 0
+    while (firstLine < layout.lineCount) {
+        val pageTop = layout.getLineTop(firstLine)
+        var lastLine = firstLine
+        while (
+            lastLine + 1 < layout.lineCount &&
+            layout.getLineBottom(lastLine + 1) - pageTop <= heightPx.coerceAtLeast(1)
+        ) {
+            lastLine++
+        }
+        val start = layout.getLineStart(firstLine)
+        val end = layout.getLineEnd(lastLine).coerceAtLeast(start)
+        pages.add(ReaderPage(content.substring(start, end), start, end))
+        firstLine = lastLine + 1
+    }
+    return pages
 }
 
 data class PassageMatch(
@@ -168,7 +285,9 @@ object StorageHelper {
                     author = obj.optString("author", "Importado"),
                     category = obj.optString("category", "Biblioteca Personal"),
                     content = obj.getString("content"),
-                    isCustom = true
+                    isCustom = true,
+                    sourceUri = obj.optString("sourceUri").takeIf { it.isNotBlank() },
+                    isPdf = obj.optBoolean("isPdf", false)
                 )
             }
         } catch (_: Exception) {
@@ -185,6 +304,8 @@ object StorageHelper {
                 put("author", book.author)
                 put("category", book.category)
                 put("content", book.content)
+                put("sourceUri", book.sourceUri)
+                put("isPdf", book.isPdf)
             })
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -618,10 +739,25 @@ private fun loadDownloadedBooks(context: Context): List<Book> {
                     author = "Archivo Descargado",
                     category = "PDF / Texto",
                     content = content,
-                    isCustom = true
+                    isCustom = true,
+                    sourceUri = Uri.fromFile(file).toString(),
+                    isPdf = file.extension.equals("pdf", ignoreCase = true)
                 )
             }
         }.toList()
+}
+
+private fun findDownloadedBookSource(context: Context, title: String): Pair<String?, Boolean> {
+    val directory = File(context.filesDir, "libros_descargados")
+    val file = directory.listFiles()
+        ?.firstOrNull {
+            it.isFile &&
+                it.nameWithoutExtension.equals(title, ignoreCase = true) &&
+                it.extension.lowercase() in setOf("pdf", "txt")
+        }
+    return file?.let {
+        Uri.fromFile(it).toString() to it.extension.equals("pdf", ignoreCase = true)
+    } ?: (null to false)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -683,7 +819,14 @@ fun GnosisLibraryApp() {
         StorageHelper.saveRecentBookIds(context, recentBookIds)
     }
 
-    fun registerImportedBook(title: String, extractedText: String, author: String, id: String) {
+    fun registerImportedBook(
+        title: String,
+        extractedText: String,
+        author: String,
+        id: String,
+        sourceUri: String? = null,
+        isPdf: Boolean = false
+    ) {
         autoAdvance = false
         tts?.stop()
         speaking = false
@@ -698,7 +841,9 @@ fun GnosisLibraryApp() {
             author = author,
             category = "PDF / Texto",
             content = extractedText,
-            isCustom = true
+            isCustom = true,
+            sourceUri = sourceUri,
+            isPdf = isPdf
         )
         val updated = listOf(newBook) + allBooks
         allBooks = updated
@@ -741,11 +886,64 @@ fun GnosisLibraryApp() {
         if (uri != null) {
             val (title, extractedText) = extractTextFromUri(context, uri)
             if (extractedText.isNotBlank()) {
+                val sourceUri = try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                    uri.toString()
+                } catch (_: SecurityException) {
+                    val displayName = context.contentResolver.query(
+                        uri,
+                        null,
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        val nameIndex =
+                            cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
+                    }?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "importado-${System.currentTimeMillis()}"
+                    try {
+                        val directory = File(context.noBackupFilesDir, "reader_sources")
+                        if (!directory.exists() && !directory.mkdirs()) {
+                            throw IOException("No se pudo guardar una copia local del archivo.")
+                        }
+                        val copy = File(directory, "${System.currentTimeMillis()}-$displayName")
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(copy).use { output -> input.copyTo(output) }
+                        } ?: throw IOException("No se pudo leer el archivo original.")
+                        Uri.fromFile(copy).toString()
+                    } catch (exception: IOException) {
+                        Toast.makeText(
+                            context,
+                            "Se importó el texto, pero no se pudo conservar el archivo original: ${exception.localizedMessage}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        null
+                    }
+                }
+                val displayName = context.contentResolver.query(
+                    uri,
+                    null,
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
+                }
+                val isPdf = context.contentResolver.getType(uri) == "application/pdf" ||
+                    displayName?.endsWith(".pdf", ignoreCase = true) == true
                 registerImportedBook(
                     title,
                     extractedText,
                     "Archivo Importado",
-                    "custom_${System.currentTimeMillis()}"
+                    "custom_${System.currentTimeMillis()}",
+                    sourceUri,
+                    isPdf
                 )
             }
         }
@@ -901,30 +1099,21 @@ fun GnosisLibraryApp() {
     Scaffold(
         containerColor = bgColor,
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "Biblioteca Gnosis Pro",
-                        color = textColor,
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = cardColor)
-            )
+            if (selectedTab != LibraryTab.READER) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = "Biblioteca Gnosis Pro",
+                            color = textColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = cardColor)
+                )
+            }
         },
         bottomBar = {
-            Column {
-                if (selectedTab == LibraryTab.READER && (speaking || paused)) {
-                    SpeechMiniPlayer(
-                        speaking = speaking,
-                        paused = paused,
-                        cardColor = cardColor,
-                        textColor = textColor,
-                        subtleText = subtleText,
-                        onPauseResume = ::pauseResumeSpeech,
-                        onStop = ::stopSpeech
-                    )
-                }
+            if (selectedTab != LibraryTab.READER) {
                 NavigationBar(containerColor = cardColor) {
                     LibraryTab.entries.forEach { tab ->
                         val icon = when (tab) {
@@ -972,6 +1161,10 @@ fun GnosisLibraryApp() {
                 )
                 LibraryTab.READER -> ReaderScreen(
                     book = selectedBook,
+                    onReturnToLibrary = {
+                        stopSpeech()
+                        selectedTab = LibraryTab.LIBRARY
+                    },
                     selectedParagraph = selectedParagraph,
                     scrollSignal = scrollSignal,
                     pastedText = pastedText,
@@ -1037,6 +1230,7 @@ fun GnosisLibraryApp() {
                         selectedParagraph = targetIndex
                         scrollSignal++
                     },
+                    onPageParagraphChange = { selectedParagraph = it },
                     availableBooks = allBooks,
                     onSpeak = { index ->
                         if (latestPastedText.isNotBlank()) {
@@ -1127,11 +1321,14 @@ fun GnosisLibraryApp() {
                         StorageHelper.saveBookmarks(context, updated)
                     },
                     onBookDownloaded = { title, extractedText ->
+                        val (sourceUri, isPdf) = findDownloadedBookSource(context, title)
                         registerImportedBook(
                             title,
                             extractedText,
                             "Archivo Descargado",
-                            "downloaded_${System.currentTimeMillis()}"
+                            "downloaded_${System.currentTimeMillis()}",
+                            sourceUri,
+                            isPdf
                         )
                         Toast.makeText(context, "Libro listo para leer", Toast.LENGTH_SHORT).show()
                     },
@@ -1509,7 +1706,7 @@ fun extractChaptersFromBook(paragraphs: List<String>): List<ChapterEntry> {
                 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ReaderScreen(
+private fun ReaderToolsScreen(
     book: Book,
     selectedParagraph: Int,
     scrollSignal: Int,
@@ -2027,6 +2224,673 @@ fun ReaderScreen(
                         modifier = Modifier.padding(14.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+private fun readerPageForParagraph(
+    book: Book,
+    paragraphs: List<String>,
+    pages: List<ReaderPage>,
+    paragraphIndex: Int,
+    pageCount: Int
+): Int {
+    if (pageCount <= 1 || paragraphs.isEmpty()) return 0
+    val safeIndex = paragraphIndex.coerceIn(paragraphs.indices)
+    if (book.isPdf) {
+        for (index in safeIndex downTo 0) {
+            val pageNumber = Regex("""^\[Página\s+(\d+)""")
+                .find(paragraphs[index])
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+            if (pageNumber != null) return (pageNumber - 1).coerceIn(0, pageCount - 1)
+        }
+        return 0
+    }
+
+    val paragraph = paragraphs[safeIndex]
+    val offset = book.content.indexOf(paragraph).takeIf { it >= 0 } ?: return 0
+    return pages.indexOfFirst { offset >= it.startOffset && offset < it.endOffset }
+        .takeIf { it >= 0 }
+        ?.coerceIn(0, pageCount - 1)
+        ?: 0
+}
+
+private fun readerParagraphForPage(
+    book: Book,
+    paragraphs: List<String>,
+    pages: List<ReaderPage>,
+    pageIndex: Int
+): Int {
+    if (paragraphs.isEmpty()) return 0
+    if (book.isPdf) {
+        val marker = paragraphs.indexOfFirst {
+            Regex("""^\[Página\s+${pageIndex + 1}(?:\s|\])""").containsMatchIn(it)
+        }
+        if (marker >= 0) {
+            return (marker + 1 until paragraphs.size)
+                .firstOrNull {
+                    !(paragraphs[it].startsWith("[Página ") && paragraphs[it].endsWith("]")) &&
+                        paragraphs[it].isNotBlank()
+                }
+                ?: marker
+        }
+        return -1
+    }
+
+    val page = pages.getOrNull(pageIndex) ?: return 0
+    return paragraphs.indexOfFirst { paragraph ->
+        val start = book.content.indexOf(paragraph)
+        val end = start + paragraph.length
+        start >= 0 && end > page.startOffset && start < page.endOffset
+    }.coerceAtLeast(0)
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun ReaderScreen(
+    book: Book,
+    onReturnToLibrary: () -> Unit,
+    selectedParagraph: Int,
+    scrollSignal: Int,
+    pastedText: String,
+    onPastedTextChange: (String) -> Unit,
+    onSavePastedAsBook: (String) -> Unit,
+    onImportFile: () -> Unit,
+    onDeleteCustomBook: (Book) -> Unit,
+    fontSize: Float,
+    speechRate: Float,
+    speechPitch: Float,
+    speaking: Boolean,
+    paused: Boolean,
+    cardColor: Color,
+    textColor: Color,
+    subtleText: Color,
+    onFontChange: (Float) -> Unit,
+    onRateChange: (Float) -> Unit,
+    onPitchChange: (Float) -> Unit,
+    onChooseBook: (Book) -> Unit,
+    onJumpToParagraph: (Int) -> Unit,
+    onPageParagraphChange: (Int) -> Unit,
+    availableBooks: List<Book>,
+    onSpeak: (Int) -> Unit,
+    onPauseResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val paragraphs = remember(book.id, book.content) { book.paragraphs() }
+    val chapters = remember(book.id, book.content) { extractChaptersFromBook(paragraphs) }
+    var showReaderControls by remember { mutableStateOf(true) }
+    var showIndexDialog by remember { mutableStateOf(false) }
+    var showToolsDialog by remember { mutableStateOf(false) }
+    var searchRequested by remember { mutableStateOf(false) }
+    var searchQuery by remember(book.id) { mutableStateOf("") }
+    var pdfDocument by remember(book.id) { mutableStateOf<PdfReaderDocument?>(null) }
+    var pdfError by remember(book.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(book.id, book.sourceUri, book.isPdf) {
+        pdfDocument = null
+        pdfError = null
+        if (book.isPdf && !book.sourceUri.isNullOrBlank()) {
+            try {
+                pdfDocument = withContext(Dispatchers.IO) {
+                    PdfReaderDocument(context.applicationContext, Uri.parse(book.sourceUri))
+                }
+            } catch (exception: Exception) {
+                if (exception is CancellationException) throw exception
+                pdfError = exception.localizedMessage ?: "No se pudo abrir el PDF."
+            }
+        } else if (book.isPdf) {
+            pdfError = "No está disponible el archivo PDF original."
+        }
+    }
+
+    DisposableEffect(pdfDocument) {
+        onDispose { pdfDocument?.close() }
+    }
+
+    BackHandler(enabled = !showIndexDialog && !showToolsDialog) {
+        onReturnToLibrary()
+    }
+
+    LaunchedEffect(book.id) {
+        showReaderControls = true
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0D12))
+    ) {
+        if (showReaderControls) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF171C24))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onReturnToLibrary,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Volver a la estantería")
+                    }
+                    Text(
+                        text = book.title,
+                        modifier = Modifier.weight(1f),
+                        color = textColor,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    TextButton(
+                        onClick = { showIndexDialog = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.FormatListBulleted,
+                            contentDescription = "Índice de capítulos",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(" ${chapters.size}", maxLines = 1)
+                    }
+                    IconButton(
+                        onClick = { showToolsDialog = true },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "Más opciones")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        placeholder = { Text("Buscar texto", maxLines = 1) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = "Buscar texto")
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = { searchRequested = true }
+                        )
+                    )
+                    TextButton(
+                        onClick = { onFontChange((fontSize - 1f).coerceAtLeast(13f)) },
+                        contentPadding = PaddingValues(horizontal = 2.dp)
+                    ) {
+                        Text("A-", color = textColor, fontSize = 14.sp)
+                    }
+                    TextButton(
+                        onClick = { onFontChange((fontSize + 1f).coerceAtMost(28f)) },
+                        contentPadding = PaddingValues(horizontal = 2.dp)
+                    ) {
+                        Text("A+", color = textColor, fontSize = 14.sp)
+                    }
+                    IconButton(
+                        onClick = {
+                            if (speaking || paused) onPauseResume()
+                            else onSpeak(selectedParagraph)
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            if (speaking) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (speaking) "Pausar lectura" else "Reproducir lectura"
+                        )
+                    }
+                    IconButton(onClick = onStop, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.Stop, contentDescription = "Detener lectura")
+                    }
+                }
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            val pageWidthPx = with(density) { maxWidth.roundToPx() }
+            val pageHeightPx = with(density) {
+                (maxHeight - (if (showReaderControls) 100.dp else 0.dp) - 36.dp)
+                    .coerceAtLeast(1.dp)
+                    .roundToPx()
+            }
+            val textPages = remember(
+                book.id,
+                book.content,
+                fontSize,
+                pageWidthPx,
+                pageHeightPx,
+                density.density,
+                density.fontScale,
+                book.isPdf
+            ) {
+                if (book.isPdf) emptyList()
+                else paginateText(
+                    content = book.content,
+                    fontSizeSp = fontSize,
+                    widthPx = with(density) { (maxWidth - 48.dp).coerceAtLeast(1.dp).roundToPx() },
+                    heightPx = pageHeightPx,
+                    scaledDensity = density.fontScale * density.density
+                )
+            }
+            val pageCount = if (book.isPdf) {
+                pdfDocument?.pageCount?.coerceAtLeast(1) ?: 1
+            } else {
+                textPages.size.coerceAtLeast(1)
+            }
+            val initialPage = readerPageForParagraph(
+                book,
+                paragraphs,
+                textPages,
+                selectedParagraph,
+                pageCount
+            )
+            val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { pageCount })
+            val currentPage = pagerState.currentPage.coerceIn(0, pageCount - 1)
+
+            LaunchedEffect(book.id, pageCount) {
+                if (pagerState.currentPage != initialPage) pagerState.scrollToPage(initialPage)
+            }
+
+            LaunchedEffect(book.id, scrollSignal, pageCount) {
+                val target = readerPageForParagraph(
+                    book,
+                    paragraphs,
+                    textPages,
+                    selectedParagraph,
+                    pageCount
+                )
+                if (target != pagerState.currentPage) {
+                    pagerState.animateScrollToPage(target)
+                }
+            }
+
+            LaunchedEffect(searchRequested, searchQuery, pageCount) {
+                if (searchRequested) {
+                    val target = if (book.isPdf) {
+                        paragraphs.indexOfFirst {
+                            it.contains(searchQuery, ignoreCase = true)
+                        }.takeIf { it >= 0 }?.let {
+                            readerPageForParagraph(book, paragraphs, textPages, it, pageCount)
+                        }
+                    } else {
+                        textPages.indexOfFirst {
+                            it.text.contains(searchQuery, ignoreCase = true)
+                        }.takeIf { it >= 0 } ?: book.content.indexOf(
+                            searchQuery,
+                            ignoreCase = true
+                        ).takeIf { it >= 0 }?.let { offset ->
+                            textPages.indexOfFirst {
+                                offset >= it.startOffset && offset < it.endOffset
+                            }.takeIf { it >= 0 }
+                        }
+                    }
+                    if (target != null && searchQuery.isNotBlank()) {
+                        pagerState.animateScrollToPage(target.coerceIn(0, pageCount - 1))
+                    }
+                    searchRequested = false
+                }
+            }
+
+            LaunchedEffect(book.id, currentPage, pageCount) {
+                val paragraphIndex = readerParagraphForPage(
+                    book,
+                    paragraphs,
+                    textPages,
+                    currentPage
+                )
+                if (paragraphIndex >= 0 && paragraphIndex != selectedParagraph) {
+                    onPageParagraphChange(paragraphIndex)
+                }
+            }
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) { pageIndex ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { showReaderControls = !showReaderControls },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (book.isPdf) {
+                        val document = pdfDocument
+                        if (document != null) {
+                            var bitmap by remember(document, pageIndex, pageWidthPx) {
+                                mutableStateOf<Bitmap?>(null)
+                            }
+                            var pageError by remember(document, pageIndex) {
+                                mutableStateOf<String?>(null)
+                            }
+                            LaunchedEffect(document, pageIndex, pageWidthPx) {
+                                try {
+                                    bitmap = withContext(Dispatchers.IO) {
+                                        document.renderPage(pageIndex, pageWidthPx)
+                                    }
+                                    pageError = null
+                                } catch (exception: Exception) {
+                                    if (exception is CancellationException) throw exception
+                                    pageError = exception.localizedMessage
+                                        ?: "No se pudo renderizar la página."
+                                }
+                            }
+                            DisposableEffect(bitmap) {
+                                onDispose { bitmap?.recycle() }
+                            }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap!!.asImageBitmap(),
+                                    contentDescription = "Página ${pageIndex + 1}",
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            } else {
+                                Text(
+                                    pageError ?: "Cargando página ${pageIndex + 1}…",
+                                    color = textColor,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(24.dp)
+                                )
+                            }
+                        } else {
+                            Text(
+                                pdfError ?: "Abriendo PDF…",
+                                color = textColor,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(24.dp)
+                            )
+                        }
+                    } else {
+                        val page = textPages.getOrNull(pageIndex)
+                        if (page != null) {
+                            Text(
+                                text = page.text,
+                                color = Color(0xFF1B1A17),
+                                fontSize = fontSize.sp,
+                                lineHeight = (fontSize * 1.45f).sp,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xFFF5F1E8))
+                                    .padding(horizontal = 24.dp, vertical = 18.dp)
+                            )
+                        }
+                    }
+                }
+                }
+
+                if (showReaderControls) {
+                    ReaderPageStrip(
+                        currentPage = currentPage,
+                        pageCount = pageCount,
+                        chapters = chapters,
+                        pageForParagraph = { index ->
+                            readerPageForParagraph(book, paragraphs, textPages, index, pageCount)
+                        },
+                        onSelectPage = { index ->
+                            scope.launch { pagerState.animateScrollToPage(index) }
+                        },
+                        onSearch = {
+                            searchRequested = true
+                        },
+                        onShowIndex = { showIndexDialog = true },
+                        onPrevious = {
+                            scope.launch {
+                                pagerState.animateScrollToPage((currentPage - 1).coerceAtLeast(0))
+                            }
+                        },
+                        onNext = {
+                            scope.launch {
+                                pagerState.animateScrollToPage((currentPage + 1).coerceAtMost(pageCount - 1))
+                            }
+                        },
+                        textColor = textColor,
+                        subtleText = subtleText
+                    )
+                }
+            }
+        }
+    }
+
+    if (showIndexDialog) {
+        AlertDialog(
+            onDismissRequest = { showIndexDialog = false },
+            containerColor = cardColor,
+            title = { Text("Índice de capítulos (${chapters.size})", color = textColor) },
+            text = {
+                if (chapters.isEmpty()) {
+                    Text("No se detectaron capítulos en este libro.", color = subtleText)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(chapters) { chapter ->
+                            TextButton(
+                                onClick = {
+                                    onJumpToParagraph(chapter.paragraphIndex)
+                                    showIndexDialog = false
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    chapter.title,
+                                    modifier = Modifier.weight(1f),
+                                    color = textColor,
+                                    textAlign = TextAlign.Start,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(chapter.pageLabel, color = Color(0xFF38BDF8))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showIndexDialog = false }) { Text("Cerrar") }
+            }
+        )
+    }
+
+    if (showToolsDialog) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showToolsDialog = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(8.dp),
+                color = Color(0xFF0E1116),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                ReaderToolsScreen(
+                    book = book,
+                    selectedParagraph = selectedParagraph,
+                    scrollSignal = scrollSignal,
+                    pastedText = pastedText,
+                    onPastedTextChange = onPastedTextChange,
+                    onSavePastedAsBook = {
+                        onSavePastedAsBook(it)
+                        showToolsDialog = false
+                    },
+                    onImportFile = {
+                        showToolsDialog = false
+                        onImportFile()
+                    },
+                    onDeleteCustomBook = onDeleteCustomBook,
+                    fontSize = fontSize,
+                    speechRate = speechRate,
+                    speechPitch = speechPitch,
+                    speaking = speaking,
+                    paused = paused,
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    subtleText = subtleText,
+                    onFontChange = onFontChange,
+                    onRateChange = onRateChange,
+                    onPitchChange = onPitchChange,
+                    onChooseBook = {
+                        onChooseBook(it)
+                        showToolsDialog = false
+                    },
+                    onJumpToParagraph = {
+                        onJumpToParagraph(it)
+                        showToolsDialog = false
+                    },
+                    availableBooks = availableBooks,
+                    onSpeak = onSpeak,
+                    onPauseResume = onPauseResume,
+                    onStop = onStop
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderPageStrip(
+    currentPage: Int,
+    pageCount: Int,
+    chapters: List<ChapterEntry>,
+    pageForParagraph: (Int) -> Int,
+    onSelectPage: (Int) -> Unit,
+    onSearch: () -> Unit,
+    onShowIndex: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    textColor: Color,
+    subtleText: Color
+) {
+    val thumbnailListState = rememberLazyListState()
+
+    LaunchedEffect(currentPage) {
+        thumbnailListState.animateScrollToItem(currentPage)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF171C24))
+            .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(58.dp)
+                    .height(50.dp)
+                    .background(Color(0xFF252D38), RoundedCornerShape(8.dp))
+                    .clickable(onClick = onShowIndex)
+                    .padding(vertical = 3.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("${currentPage + 1}", color = textColor, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("/ $pageCount", color = subtleText, fontSize = 10.sp)
+            }
+            LazyRow(
+                state = thumbnailListState,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+            ) {
+                items(pageCount) { index ->
+                    val chapter = chapters.firstOrNull {
+                        pageForParagraph(it.paragraphIndex) == index
+                    }
+                    Card(
+                        modifier = Modifier
+                            .width(66.dp)
+                            .height(46.dp)
+                            .clickable { onSelectPage(index) },
+                        shape = RoundedCornerShape(7.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (index == currentPage) {
+                                Color(0xFF243B53)
+                            } else {
+                                Color(0xFF202631)
+                            }
+                        ),
+                        border = if (index == currentPage) {
+                            androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFF38BDF8))
+                        } else {
+                            null
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                "${index + 1}",
+                                color = textColor,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                chapter?.title ?: "Página",
+                                color = subtleText,
+                                fontSize = 8.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceAround,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onSearch, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.Search, contentDescription = "Buscar palabra", tint = textColor)
+            }
+            IconButton(onClick = onShowIndex, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.Bookmarks, contentDescription = "Capítulos y marcadores", tint = textColor)
+            }
+            IconButton(onClick = onPrevious, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.NavigateBefore, contentDescription = "Página anterior", tint = textColor)
+            }
+            IconButton(onClick = onNext, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.NavigateNext, contentDescription = "Página siguiente", tint = textColor)
             }
         }
     }
