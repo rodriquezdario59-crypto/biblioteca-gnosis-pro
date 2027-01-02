@@ -736,6 +736,34 @@ fun defaultBooks(): List<Book> = listOf(
         """.trimIndent()
     )
 )
+private fun loadAssetTxtBooks(context: Context): List<Book> {
+    val files = try {
+        context.assets.list("")?.filter {
+            it.endsWith(".txt", ignoreCase = true) && !it.equals("leeme.txt", ignoreCase = true)
+        } ?: emptyList()
+    } catch (_: Exception) {
+        emptyList()
+    }
+    return files.sorted().mapNotNull { fileName ->
+        try {
+            val content = context.assets.open(fileName).bufferedReader(Charsets.UTF_8).use {
+                it.readText().trim()
+            }
+            if (content.isBlank()) null
+            else Book(
+                id = "asset_$fileName",
+                title = fileName.substringBeforeLast(".").replace("_", " ").trim(),
+                author = "Biblioteca Gnóstica",
+                category = "Libros incluidos",
+                content = content,
+                isCustom = false
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
 
 private fun loadDownloadedBooks(context: Context): List<Book> {
     return context.filesDir.walkTopDown()
@@ -782,10 +810,13 @@ fun GnosisLibraryApp() {
         mutableStateOf(StorageHelper.loadCustomBooks(context) + defaultBooks())
     }
     val latestBooks by rememberUpdatedState(allBooks)
-    LaunchedEffect(context) {
-        val downloadedBooks = withContext(Dispatchers.IO) { loadDownloadedBooks(context) }
-        allBooks = (latestBooks + downloadedBooks).distinctBy { it.title to it.content }
+        LaunchedEffect(context) {
+        val loadedBooks = withContext(Dispatchers.IO) {
+            loadAssetTxtBooks(context) + loadDownloadedBooks(context)
+        }
+        allBooks = (latestBooks + loadedBooks).distinctBy { it.title }
     }
+
     val repository = remember(allBooks) { GnosisRepository(allBooks) }
 
     var selectedTab by remember { mutableStateOf(LibraryTab.LIBRARY) }
