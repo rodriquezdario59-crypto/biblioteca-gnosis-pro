@@ -621,7 +621,7 @@ private fun loadDownloadedBooks(context: Context): List<Book> {
                     isCustom = true
                 )
             }
-        }
+        }.toList()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
