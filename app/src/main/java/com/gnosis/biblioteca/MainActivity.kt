@@ -2874,7 +2874,7 @@ fun ReaderScreen(
                     }
                 }
               } 
-            } 
+                
                 if (showReaderControls) {
                     ReaderPageStrip(
                         currentPage = currentPage,
