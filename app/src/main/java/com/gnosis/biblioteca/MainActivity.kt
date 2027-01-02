@@ -2873,7 +2873,7 @@ fun ReaderScreen(
                         }
                     }
                 }
-                }
+                
 
                 if (showReaderControls) {
                     ReaderPageStrip(
@@ -2956,7 +2956,7 @@ fun ReaderScreen(
                 }
             }
         }
-    
+      } 
 
     if (showIndexDialog) {
         AlertDialog(
