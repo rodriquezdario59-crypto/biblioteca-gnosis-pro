@@ -16,6 +16,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebView
@@ -127,34 +128,39 @@ private class PdfReaderDocument(context: Context, uri: Uri) : Closeable {
         descriptor.close()
         throw exception
     }
+    private val pdfLock = Any()
 
     val pageCount: Int
-        get() = renderer.pageCount
+        get() = synchronized(pdfLock) { renderer.pageCount }
 
-    @Synchronized
     fun renderPage(index: Int, targetWidth: Int): Bitmap {
-        val page = renderer.openPage(index)
-        return page.use {
-            val width = targetWidth.coerceAtLeast(1)
-            val height = (width.toFloat() * it.height / it.width).toInt().coerceAtLeast(1)
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return synchronized(pdfLock) {
+            val page = renderer.openPage(index)
             try {
-                android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
-                it.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                bitmap
-            } catch (exception: Exception) {
-                bitmap.recycle()
-                throw exception
+                val width = targetWidth.coerceAtLeast(1)
+                val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                } catch (exception: Exception) {
+                    bitmap.recycle()
+                    throw exception
+                }
+            } finally {
+                page.close()
             }
         }
     }
 
-    @Synchronized
     override fun close() {
-        try {
-            renderer.close()
-        } finally {
-            descriptor.close()
+        synchronized(pdfLock) {
+            try {
+                renderer.close()
+            } finally {
+                descriptor.close()
+            }
         }
     }
 }
@@ -2327,30 +2333,37 @@ fun ReaderScreen(
     var showReaderControls by remember { mutableStateOf(true) }
     var showIndexDialog by remember { mutableStateOf(false) }
     var showToolsDialog by remember { mutableStateOf(false) }
+    var showSearchField by remember(book.id) { mutableStateOf(false) }
     var searchRequested by remember { mutableStateOf(false) }
     var searchQuery by remember(book.id) { mutableStateOf("") }
-    var pdfDocument by remember(book.id) { mutableStateOf<PdfReaderDocument?>(null) }
-    var pdfError by remember(book.id) { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(book.id, book.sourceUri, book.isPdf) {
-        pdfDocument = null
-        pdfError = null
-        if (book.isPdf && !book.sourceUri.isNullOrBlank()) {
-            try {
-                pdfDocument = withContext(Dispatchers.IO) {
-                    PdfReaderDocument(context.applicationContext, Uri.parse(book.sourceUri))
-                }
-            } catch (exception: Exception) {
-                if (exception is CancellationException) throw exception
-                pdfError = exception.localizedMessage ?: "No se pudo abrir el PDF."
+    val pdfFile = remember(book.id, book.sourceUri, book.isPdf) {
+        if (book.isPdf) book.sourceUri?.takeIf(String::isNotBlank)?.let(Uri::parse) else null
+    }
+    val pdfDocumentResult = remember(book.isPdf, pdfFile) {
+        if (book.isPdf && pdfFile == null) {
+            Result.failure<PdfReaderDocument>(IOException("No está disponible el archivo PDF original."))
+        } else {
+            pdfFile?.let { uri ->
+                runCatching { PdfReaderDocument(context.applicationContext, uri) }
             }
-        } else if (book.isPdf) {
-            pdfError = "No está disponible el archivo PDF original."
         }
     }
+    val pdfDocument = pdfDocumentResult?.getOrNull()
+    val pdfError = pdfDocumentResult?.exceptionOrNull()?.localizedMessage
+        ?: if (book.isPdf && pdfFile == null) {
+            "No está disponible el archivo PDF original."
+        } else {
+            null
+        }
 
-    DisposableEffect(pdfDocument) {
-        onDispose { pdfDocument?.close() }
+    DisposableEffect(pdfFile) {
+        onDispose {
+            try {
+                pdfDocument?.close()
+            } catch (exception: Exception) {
+                Log.e("ReaderScreen", "No se pudo cerrar el documento PDF.", exception)
+            }
+        }
     }
 
     BackHandler(enabled = !showIndexDialog && !showToolsDialog) {
@@ -2381,7 +2394,11 @@ fun ReaderScreen(
                         onClick = onReturnToLibrary,
                         modifier = Modifier.size(40.dp)
                     ) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Volver a la estantería")
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Volver a la estantería",
+                            tint = Color.White
+                        )
                     }
                     Text(
                         text = book.title,
@@ -2398,15 +2415,20 @@ fun ReaderScreen(
                         Icon(
                             Icons.Default.FormatListBulleted,
                             contentDescription = "Índice de capítulos",
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(18.dp),
+                            tint = Color.White
                         )
-                        Text(" ${chapters.size}", maxLines = 1)
+                        Text(" ${chapters.size}", maxLines = 1, color = Color.White)
                     }
                     IconButton(
                         onClick = { showToolsDialog = true },
                         modifier = Modifier.size(40.dp)
                     ) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "Más opciones")
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = "Más opciones",
+                            tint = Color.White
+                        )
                     }
                 }
 
@@ -2417,15 +2439,95 @@ fun ReaderScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    IconButton(
+                        onClick = { showSearchField = !showSearchField },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            if (showSearchField) Icons.Default.Close else Icons.Default.Search,
+                            contentDescription = if (showSearchField) "Cerrar búsqueda" else "Buscar texto",
+                            tint = Color.White
+                        )
+                    }
+                    TextButton(
+                        onClick = { onFontChange((fontSize - 1f).coerceAtLeast(13f)) },
+                        contentPadding = PaddingValues(horizontal = 2.dp),
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Text("A-", color = Color.White, fontSize = 14.sp)
+                    }
+                    TextButton(
+                        onClick = { onFontChange((fontSize + 1f).coerceAtMost(28f)) },
+                        contentPadding = PaddingValues(horizontal = 2.dp),
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Text("A+", color = Color.White, fontSize = 14.sp)
+                    }
+                    IconButton(
+                        onClick = {
+                            try {
+                                if (paused) onPauseResume()
+                                else if (!speaking) onSpeak(selectedParagraph)
+                            } catch (exception: Exception) {
+                                Log.e("ReaderScreen", "No se pudo iniciar la lectura por voz.", exception)
+                            }
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = "Reproducir o reanudar lectura",
+                            tint = if (speaking || paused) Color(0xFFFFD166) else Color.White
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            try {
+                                if (speaking) onPauseResume()
+                            } catch (exception: Exception) {
+                                Log.e("ReaderScreen", "No se pudo pausar la lectura por voz.", exception)
+                            }
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Pause,
+                            contentDescription = "Pausar lectura",
+                            tint = if (speaking) Color(0xFFFFD166) else Color.White
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            try {
+                                onStop()
+                            } catch (exception: Exception) {
+                                Log.e("ReaderScreen", "No se pudo detener la lectura por voz.", exception)
+                            }
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Stop,
+                            contentDescription = "Detener lectura",
+                            tint = Color.White
+                        )
+                    }
+                }
+                if (showSearchField) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp),
-                        placeholder = { Text("Buscar texto", maxLines = 1) },
+                            .fillMaxWidth()
+                            .height(56.dp),
+                        textStyle = androidx.compose.ui.text.TextStyle(color = Color.White),
+                        placeholder = { Text("Buscar texto", maxLines = 1, color = Color.White) },
                         leadingIcon = {
-                            Icon(Icons.Default.Search, contentDescription = "Buscar texto")
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = "Buscar texto",
+                                tint = Color.White
+                            )
                         },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -2433,33 +2535,6 @@ fun ReaderScreen(
                             onSearch = { searchRequested = true }
                         )
                     )
-                    TextButton(
-                        onClick = { onFontChange((fontSize - 1f).coerceAtLeast(13f)) },
-                        contentPadding = PaddingValues(horizontal = 2.dp)
-                    ) {
-                        Text("A-", color = textColor, fontSize = 14.sp)
-                    }
-                    TextButton(
-                        onClick = { onFontChange((fontSize + 1f).coerceAtMost(28f)) },
-                        contentPadding = PaddingValues(horizontal = 2.dp)
-                    ) {
-                        Text("A+", color = textColor, fontSize = 14.sp)
-                    }
-                    IconButton(
-                        onClick = {
-                            if (speaking || paused) onPauseResume()
-                            else onSpeak(selectedParagraph)
-                        },
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            if (speaking) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (speaking) "Pausar lectura" else "Reproducir lectura"
-                        )
-                    }
-                    IconButton(onClick = onStop, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Default.Stop, contentDescription = "Detener lectura")
-                    }
                 }
             }
         }
@@ -2565,7 +2640,8 @@ fun ReaderScreen(
                 }
             }
 
-            Column(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
@@ -2575,7 +2651,13 @@ fun ReaderScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable { showReaderControls = !showReaderControls },
+                        .clickable {
+                            try {
+                                showReaderControls = !showReaderControls
+                            } catch (exception: Exception) {
+                                Log.e("ReaderScreen", "No se pudieron cambiar los controles del lector.", exception)
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     if (book.isPdf) {
@@ -2672,6 +2754,56 @@ fun ReaderScreen(
                         textColor = textColor,
                         subtleText = subtleText
                     )
+                }
+            }
+                if (speaking || paused) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(
+                                end = 12.dp,
+                                bottom = if (showReaderControls) 64.dp else 12.dp
+                            ),
+                        color = Color(0xFF252D38),
+                        shape = RoundedCornerShape(24.dp),
+                        shadowElevation = 8.dp
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    try {
+                                        if (speaking || paused) onPauseResume()
+                                        else onSpeak(selectedParagraph)
+                                    } catch (exception: Exception) {
+                                        Log.e("ReaderScreen", "No se pudo reanudar el audio.", exception)
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    if (speaking) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (speaking) "Pausar lectura" else "Reanudar lectura",
+                                    tint = Color.White
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    try {
+                                        onStop()
+                                    } catch (exception: Exception) {
+                                        Log.e("ReaderScreen", "No se pudo detener el audio.", exception)
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Stop,
+                                    contentDescription = "Detener lectura",
+                                    tint = Color.White
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2825,7 +2957,7 @@ private fun ReaderPageStrip(
                     .weight(1f)
                     .padding(start = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 1.dp)
             ) {
                 items(pageCount) { index ->
                     val chapter = chapters.firstOrNull {
@@ -2853,7 +2985,7 @@ private fun ReaderPageStrip(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -2866,7 +2998,7 @@ private fun ReaderPageStrip(
                             Text(
                                 chapter?.title ?: "Página",
                                 color = subtleText,
-                                fontSize = 8.sp,
+                                fontSize = 9.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
