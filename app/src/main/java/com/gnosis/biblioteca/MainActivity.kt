@@ -114,17 +114,31 @@ private data class ReaderPage(
     val endOffset: Int
 )
 
+private data class ImportedBookPayload(
+    val title: String,
+    val extractedText: String,
+    val sourceUri: String?,
+    val isPdf: Boolean
+)
+
 private class PdfReaderDocument(context: Context, uri: Uri) : Closeable {
     private val descriptor = if (uri.scheme == "file") {
-        ParcelFileDescriptor.open(File(uri.path.orEmpty()), ParcelFileDescriptor.MODE_READ_ONLY)
+        val file = File(uri.path.orEmpty())
+        if (!file.exists() || file.length() <= 0L) {
+            throw IOException("El archivo PDF no existe o está vacío.")
+        }
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     } else {
         context.contentResolver.openFileDescriptor(uri, "r")
             ?: throw IOException("No se pudo abrir el archivo PDF.")
     }
 
     private val renderer = try {
+        if (descriptor.statSize == 0L) {
+            throw IOException("El archivo PDF está vacío.")
+        }
         PdfRenderer(descriptor)
-    } catch (exception: Exception) {
+    } catch (exception: Throwable) {
         descriptor.close()
         throw exception
     }
@@ -137,14 +151,14 @@ private class PdfReaderDocument(context: Context, uri: Uri) : Closeable {
         return synchronized(pdfLock) {
             val page = renderer.openPage(index)
             try {
-                val width = targetWidth.coerceAtLeast(1)
+                val width = targetWidth.coerceIn(1, 1080)
                 val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 try {
                     android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bitmap
-                } catch (exception: Exception) {
+                } catch (exception: Throwable) {
                     bitmap.recycle()
                     throw exception
                 }
@@ -788,6 +802,7 @@ fun GnosisLibraryApp() {
     var scrollSignal by remember { mutableIntStateOf(0) }
     var pastedText by remember { mutableStateOf("") }
     var latestPastedText by remember { mutableStateOf("") }
+    var isLoadingBook by remember { mutableStateOf(false) }
 
     var readerFontSize by remember { mutableFloatStateOf(17f) }
     var speechRate by remember { mutableFloatStateOf(1.0f) }
@@ -890,67 +905,83 @@ fun GnosisLibraryApp() {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val (title, extractedText) = extractTextFromUri(context, uri)
-            if (extractedText.isNotBlank()) {
-                val sourceUri = try {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                    uri.toString()
-                } catch (_: SecurityException) {
-                    val displayName = context.contentResolver.query(
-                        uri,
-                        null,
-                        null,
-                        null,
-                        null
-                    )?.use { cursor ->
-                        val nameIndex =
-                            cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
-                    }?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "importado-${System.currentTimeMillis()}"
-                    try {
-                        val directory = File(context.noBackupFilesDir, "reader_sources")
-                        if (!directory.exists() && !directory.mkdirs()) {
-                            throw IOException("No se pudo guardar una copia local del archivo.")
+            isLoadingBook = true
+            downloadScope.launch {
+                var openingImportedBook = false
+                try {
+                    val imported = withContext(Dispatchers.IO) {
+                        val displayName = context.contentResolver.query(
+                            uri,
+                            null,
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            val nameIndex = cursor.getColumnIndex(
+                                android.provider.OpenableColumns.DISPLAY_NAME
+                            )
+                            if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
                         }
-                        val copy = File(directory, "${System.currentTimeMillis()}-$displayName")
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            FileOutputStream(copy).use { output -> input.copyTo(output) }
-                        } ?: throw IOException("No se pudo leer el archivo original.")
-                        Uri.fromFile(copy).toString()
-                    } catch (exception: IOException) {
-                        Toast.makeText(
-                            context,
-                            "Se importó el texto, pero no se pudo conservar el archivo original: ${exception.localizedMessage}",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        null
+                        val mimeType = context.contentResolver.getType(uri)
+                        val isPdf = mimeType == "application/pdf" ||
+                            displayName?.endsWith(".pdf", ignoreCase = true) == true
+                        val safeName = displayName
+                            ?.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "importado"
+                        val extension = if (isPdf) ".pdf" else ".txt"
+                        val baseName = safeName.substringBeforeLast('.', safeName)
+                            .ifBlank { "importado" }
+                        val directory = File(context.filesDir, "reader_sources")
+                        if (!directory.exists() && !directory.mkdirs()) {
+                            throw IOException("No se pudo crear la carpeta de libros importados.")
+                        }
+                        if (!directory.isDirectory) {
+                            throw IOException("La carpeta de libros importados no es válida.")
+                        }
+                        val copy = File(directory, "${System.currentTimeMillis()}-$baseName$extension")
+                        try {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(copy).use { output -> input.copyTo(output) }
+                            } ?: throw IOException("No se pudo leer el archivo original.")
+                            if (copy.length() == 0L) {
+                                throw IOException("El archivo seleccionado está vacío.")
+                            }
+                        } catch (exception: Throwable) {
+                            copy.delete()
+                            throw exception
+                        }
+                        val (title, extractedText) = extractTextFromUri(context, uri)
+                        ImportedBookPayload(
+                            title,
+                            extractedText,
+                            Uri.fromFile(copy).toString(),
+                            isPdf
+                        )
                     }
+                    if (imported.extractedText.isNotBlank()) {
+                        registerImportedBook(
+                            imported.title,
+                            imported.extractedText,
+                            "Archivo Importado",
+                            "custom_${System.currentTimeMillis()}",
+                            imported.sourceUri,
+                            imported.isPdf
+                        )
+                        openingImportedBook = true
+                    } else {
+                        Toast.makeText(context, "No se pudo leer el archivo seleccionado.", Toast.LENGTH_LONG).show()
+                    }
+                } catch (exception: Throwable) {
+                    if (exception is CancellationException) throw exception
+                    Toast.makeText(
+                        context,
+                        "No se pudo importar el libro: ${exception.localizedMessage ?: "error desconocido"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } finally {
+                    if (!openingImportedBook) isLoadingBook = false
                 }
-                val displayName = context.contentResolver.query(
-                    uri,
-                    null,
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
-                }
-                val isPdf = context.contentResolver.getType(uri) == "application/pdf" ||
-                    displayName?.endsWith(".pdf", ignoreCase = true) == true
-                registerImportedBook(
-                    title,
-                    extractedText,
-                    "Archivo Importado",
-                    "custom_${System.currentTimeMillis()}",
-                    sourceUri,
-                    isPdf
-                )
             }
         }
     }
@@ -1154,6 +1185,7 @@ fun GnosisLibraryApp() {
                         filePickerLauncher.launch(arrayOf("application/pdf", "text/plain"))
                     },
                     onOpenBook = { book ->
+                        isLoadingBook = true
                         stopSpeech()
                         selectedBook = book
                         selectedParagraph = 0
@@ -1174,6 +1206,7 @@ fun GnosisLibraryApp() {
                     selectedParagraph = selectedParagraph,
                     scrollSignal = scrollSignal,
                     pastedText = pastedText,
+                    onLoadingChange = { isLoadingBook = it },
                     onPastedTextChange = {
                         pastedText = it
                         latestPastedText = it
@@ -1224,6 +1257,7 @@ fun GnosisLibraryApp() {
                     onRateChange = { speechRate = it },
                     onPitchChange = { speechPitch = it },
                     onChooseBook = {
+                        isLoadingBook = true
                         stopSpeech()
                         selectedBook = it
                         markBookAsRecent(it)
@@ -1371,6 +1405,30 @@ fun GnosisLibraryApp() {
                         StorageHelper.saveNotes(context, updated)
                     }
                 )
+            }
+
+            if (isLoadingBook) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.58f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = cardColor,
+                        shape = RoundedCornerShape(16.dp),
+                        tonalElevation = 8.dp
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            CircularProgressIndicator()
+                            Text("Cargando libro...", color = textColor)
+                        }
+                    }
+                }
             }
         }
     }
@@ -2302,6 +2360,7 @@ fun ReaderScreen(
     selectedParagraph: Int,
     scrollSignal: Int,
     pastedText: String,
+    onLoadingChange: (Boolean) -> Unit,
     onPastedTextChange: (String) -> Unit,
     onSavePastedAsBook: (String) -> Unit,
     onImportFile: () -> Unit,
@@ -2328,8 +2387,10 @@ fun ReaderScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val paragraphs = remember(book.id, book.content) { book.paragraphs() }
-    val chapters = remember(book.id, book.content) { extractChaptersFromBook(paragraphs) }
+    var paragraphs by remember(book.id) { mutableStateOf(emptyList<String>()) }
+    var chapters by remember(book.id) { mutableStateOf(emptyList<ChapterEntry>()) }
+    var textPages by remember(book.id) { mutableStateOf(emptyList<ReaderPage>()) }
+    var readerPreparationError by remember(book.id) { mutableStateOf<String?>(null) }
     var showReaderControls by remember { mutableStateOf(true) }
     var showIndexDialog by remember { mutableStateOf(false) }
     var showToolsDialog by remember { mutableStateOf(false) }
@@ -2339,28 +2400,15 @@ fun ReaderScreen(
     val pdfFile = remember(book.id, book.sourceUri, book.isPdf) {
         if (book.isPdf) book.sourceUri?.takeIf(String::isNotBlank)?.let(Uri::parse) else null
     }
-    val pdfDocumentResult = remember(book.isPdf, pdfFile) {
-        if (book.isPdf && pdfFile == null) {
-            Result.failure<PdfReaderDocument>(IOException("No está disponible el archivo PDF original."))
-        } else {
-            pdfFile?.let { uri ->
-                runCatching { PdfReaderDocument(context.applicationContext, uri) }
-            }
-        }
-    }
-    val pdfDocument = pdfDocumentResult?.getOrNull()
-    val pdfError = pdfDocumentResult?.exceptionOrNull()?.localizedMessage
-        ?: if (book.isPdf && pdfFile == null) {
-            "No está disponible el archivo PDF original."
-        } else {
-            null
-        }
+    var pdfDocument by remember(pdfFile) { mutableStateOf<PdfReaderDocument?>(null) }
+    var pdfError by remember(pdfFile) { mutableStateOf<String?>(null) }
+    var pdfPageCount by remember(pdfFile) { mutableIntStateOf(1) }
 
-    DisposableEffect(pdfFile) {
+    DisposableEffect(pdfDocument) {
         onDispose {
             try {
                 pdfDocument?.close()
-            } catch (exception: Exception) {
+            } catch (exception: Throwable) {
                 Log.e("ReaderScreen", "No se pudo cerrar el documento PDF.", exception)
             }
         }
@@ -2550,27 +2598,69 @@ fun ReaderScreen(
                     .coerceAtLeast(1.dp)
                     .roundToPx()
             }
-            val textPages = remember(
+            val textPageWidthPx = with(density) {
+                (maxWidth - 48.dp).coerceAtLeast(1.dp).roundToPx()
+            }
+            LaunchedEffect(
                 book.id,
-                book.content,
+                pdfFile,
                 fontSize,
-                pageWidthPx,
+                textPageWidthPx,
                 pageHeightPx,
                 density.density,
-                density.fontScale,
-                book.isPdf
+                density.fontScale
             ) {
-                if (book.isPdf) emptyList()
-                else paginateText(
-                    content = book.content,
-                    fontSizeSp = fontSize,
-                    widthPx = with(density) { (maxWidth - 48.dp).coerceAtLeast(1.dp).roundToPx() },
-                    heightPx = pageHeightPx,
-                    scaledDensity = density.fontScale * density.density
-                )
+                onLoadingChange(true)
+                try {
+                    if (book.isPdf && pdfDocument == null) {
+                        val uri = pdfFile
+                            ?: throw IOException("No está disponible el archivo PDF original.")
+                        val (document, totalPages) = withContext(Dispatchers.IO) {
+                            val openedDocument = PdfReaderDocument(context.applicationContext, uri)
+                            try {
+                                openedDocument to openedDocument.pageCount.coerceAtLeast(1)
+                            } catch (exception: Throwable) {
+                                openedDocument.close()
+                                throw exception
+                            }
+                        }
+                        pdfDocument = document
+                        pdfPageCount = totalPages
+                    }
+                    val (preparedParagraphs, preparedChapters, preparedPages) =
+                        withContext(Dispatchers.Default) {
+                            val parsedParagraphs = book.paragraphs()
+                            Triple(
+                                parsedParagraphs,
+                                extractChaptersFromBook(parsedParagraphs),
+                                if (book.isPdf) {
+                                    emptyList()
+                                } else {
+                                    paginateText(
+                                        content = book.content,
+                                        fontSizeSp = fontSize,
+                                        widthPx = textPageWidthPx,
+                                        heightPx = pageHeightPx,
+                                        scaledDensity = density.fontScale * density.density
+                                    )
+                                }
+                            )
+                        }
+                    paragraphs = preparedParagraphs
+                    chapters = preparedChapters
+                    textPages = preparedPages
+                    readerPreparationError = null
+                    if (book.isPdf) pdfError = null
+                } catch (exception: Throwable) {
+                    if (exception is CancellationException) throw exception
+                    val message = exception.localizedMessage ?: "No se pudo preparar el libro."
+                    if (book.isPdf) pdfError = message else readerPreparationError = message
+                } finally {
+                    onLoadingChange(false)
+                }
             }
             val pageCount = if (book.isPdf) {
-                pdfDocument?.pageCount?.coerceAtLeast(1) ?: 1
+                pdfPageCount
             } else {
                 textPages.size.coerceAtLeast(1)
             }
@@ -2644,6 +2734,7 @@ fun ReaderScreen(
                 Column(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
+                    beyondViewportPageCount = 0,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -2675,7 +2766,7 @@ fun ReaderScreen(
                                         document.renderPage(pageIndex, pageWidthPx)
                                     }
                                     pageError = null
-                                } catch (exception: Exception) {
+                                } catch (exception: Throwable) {
                                     if (exception is CancellationException) throw exception
                                     pageError = exception.localizedMessage
                                         ?: "No se pudo renderizar la página."
@@ -2720,6 +2811,13 @@ fun ReaderScreen(
                                     .fillMaxSize()
                                     .background(Color(0xFFF5F1E8))
                                     .padding(horizontal = 24.dp, vertical = 18.dp)
+                            )
+                        } else if (readerPreparationError != null) {
+                            Text(
+                                readerPreparationError.orEmpty(),
+                                color = textColor,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(24.dp)
                             )
                         }
                     }
