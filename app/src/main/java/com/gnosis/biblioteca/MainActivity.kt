@@ -2873,9 +2873,9 @@ fun ReaderScreen(
                         }
                     }
                 }
-              } 
-                
-                if (showReaderControls) {
+             } 
+           } 
+                 if (showReaderControls) {
                     ReaderPageStrip(
                         currentPage = currentPage,
                         pageCount = pageCount,
@@ -2904,7 +2904,7 @@ fun ReaderScreen(
                         subtleText = subtleText
                     )
                 }
-            
+              } 
                 if (speaking || paused) {
                     Surface(
                         modifier = Modifier
