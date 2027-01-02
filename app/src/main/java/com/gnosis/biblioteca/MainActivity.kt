@@ -3055,8 +3055,8 @@ fun ReaderScreen(
             }
         }
     }
-  }
-} 
+  
+      
 @Composable
 private fun ReaderPageStrip(
     currentPage: Int,
