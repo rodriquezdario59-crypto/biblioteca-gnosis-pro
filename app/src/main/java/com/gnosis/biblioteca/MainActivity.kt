@@ -2873,8 +2873,8 @@ fun ReaderScreen(
                         }
                     }
                 }
-                
-
+              } 
+            } 
                 if (showReaderControls) {
                     ReaderPageStrip(
                         currentPage = currentPage,
@@ -3055,7 +3055,7 @@ fun ReaderScreen(
             }
         }
     }
-  
+  } 
       
 @Composable
 private fun ReaderPageStrip(
