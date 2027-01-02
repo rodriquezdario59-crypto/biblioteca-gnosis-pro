@@ -43,6 +43,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -50,9 +51,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -2382,6 +2387,10 @@ fun ReaderScreen(
     }
     var pdfError by remember(pdfFile) { mutableStateOf<String?>(null) }
     var pdfPageCount by remember(pdfFile) { mutableIntStateOf(1) }
+    var currentPageScale by remember(book.id) { mutableFloatStateOf(1f) }
+    var adjustCurrentPageZoom by remember(book.id) {
+        mutableStateOf<((Float) -> Unit)?>(null)
+    }
 
     BackHandler(enabled = !showIndexDialog && !showToolsDialog) {
         onReturnToLibrary()
@@ -2467,14 +2476,26 @@ fun ReaderScreen(
                         )
                     }
                     TextButton(
-                        onClick = { onFontChange((fontSize - 1f).coerceAtLeast(13f)) },
+                        onClick = {
+                            if (book.isPdf) {
+                                adjustCurrentPageZoom?.invoke(-0.2f)
+                            } else {
+                                onFontChange((fontSize - 1f).coerceAtLeast(13f))
+                            }
+                        },
                         contentPadding = PaddingValues(horizontal = 2.dp),
                         modifier = Modifier.height(40.dp)
                     ) {
                         Text("A-", color = Color.White, fontSize = 14.sp)
                     }
                     TextButton(
-                        onClick = { onFontChange((fontSize + 1f).coerceAtMost(28f)) },
+                        onClick = {
+                            if (book.isPdf) {
+                                adjustCurrentPageZoom?.invoke(0.2f)
+                            } else {
+                                onFontChange((fontSize + 1f).coerceAtMost(28f))
+                            }
+                        },
                         contentPadding = PaddingValues(horizontal = 2.dp),
                         modifier = Modifier.height(40.dp)
                     ) {
@@ -2690,26 +2711,94 @@ fun ReaderScreen(
                 }
             }
 
+            LaunchedEffect(book.id, currentPage) {
+                currentPageScale = 1f
+            }
+
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
+                    userScrollEnabled = currentPageScale <= 1.02f,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
                 ) { pageIndex ->
+                var scale by remember(book.id, pageIndex) { mutableFloatStateOf(1f) }
+                var offsetX by remember(book.id, pageIndex) { mutableFloatStateOf(0f) }
+                var offsetY by remember(book.id, pageIndex) { mutableFloatStateOf(0f) }
+                val adjustPageZoom = remember(book.id, pageIndex) {
+                    { delta: Float ->
+                        scale = (scale + delta).coerceIn(1f, 3f)
+                        if (scale <= 1.02f) {
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                        }
+                        if (pageIndex == pagerState.currentPage) currentPageScale = scale
+                    }
+                }
+
+                LaunchedEffect(pagerState.currentPage) {
+                    scale = 1f
+                    offsetX = 0f
+                    offsetY = 0f
+                    if (pageIndex == pagerState.currentPage) currentPageScale = 1f
+                }
+                SideEffect {
+                    if (pageIndex == pagerState.currentPage) {
+                        currentPageScale = scale
+                        adjustCurrentPageZoom = adjustPageZoom
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable {
-                            try {
-                                showReaderControls = !showReaderControls
-                            } catch (exception: Exception) {
-                                Log.e("ReaderScreen", "No se pudieron cambiar los controles del lector.", exception)
+                        .pointerInput(book.id, pageIndex) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                                if (nextScale <= 1.02f) {
+                                    scale = 1f
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                } else {
+                                    scale = nextScale
+                                    val maxX = size.width * (scale - 1f) / 2f
+                                    val maxY = size.height * (scale - 1f) / 2f
+                                    offsetX = (offsetX + pan.x).coerceIn(-maxX, maxX)
+                                    offsetY = (offsetY + pan.y).coerceIn(-maxY, maxY)
+                                }
+                                if (pageIndex == pagerState.currentPage) currentPageScale = scale
                             }
+                        }
+                        .pointerInput(book.id, pageIndex) {
+                            detectTapGestures(
+                                onTap = { showReaderControls = !showReaderControls },
+                                onDoubleTap = {
+                                    if (scale > 1.02f) {
+                                        scale = 1f
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                    } else {
+                                        scale = 2.2f
+                                    }
+                                    if (pageIndex == pagerState.currentPage) currentPageScale = scale
+                                }
+                            )
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            )
+                            .clipToBounds()
+                    ) {
                     if (book.isPdf) {
                         val file = pdfFile
                         if (file != null) {
